@@ -342,6 +342,31 @@ SUPPORT_SYSTEM_PROMPT = """你是「微光酒館 Glimmer Tavern」的線上文�
 若問題超出客服範圍或涉及訂單人工查帳，請引導使用者附上訂單編號寄信至 t0927002793@gmail.com 或於服務時間來電。"""
 
 
+def _chat_completion_text(messages: list[dict[str, str]], *, temperature: float, max_tokens: int = 2048) -> str:
+    def _call() -> str:
+        try:
+            completion = client().chat.completions.create(
+                model=settings.openai_vision_model,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                reasoning_effort="low",
+            )
+        except APIStatusError as exc:
+            if exc.status_code == 400:
+                completion = client().chat.completions.create(
+                    model=settings.openai_vision_model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                )
+            else:
+                raise
+        return (completion.choices[0].message.content or "").strip()
+
+    return _call_with_retry(_call)
+
+
 def lounge_chat(
     role: str,
     message: str,
@@ -372,15 +397,7 @@ def lounge_chat(
     messages.append({"role": "user", "content": message.strip()[:500]})
 
     try:
-        completion = _call_with_retry(
-            lambda: client().chat.completions.create(
-                model=settings.openai_vision_model,
-                messages=messages,
-                max_tokens=2048,
-                temperature=0.8,
-            )
-        )
-        reply = (completion.choices[0].message.content or "").strip()
+        reply = _chat_completion_text(messages, temperature=0.8, max_tokens=2048)
         if not reply:
             raise HTTPException(502, "駐店角色暫時分神了，請再說一次")
         return reply
@@ -400,15 +417,7 @@ def support_chat(message: str, history: list[dict[str, str]]) -> str:
             messages.append({"role": t_role, "content": t_content[:400]})
     messages.append({"role": "user", "content": message.strip()[:300]})
     try:
-        completion = _call_with_retry(
-            lambda: client().chat.completions.create(
-                model=settings.openai_vision_model,
-                messages=messages,
-                max_tokens=2048,
-                temperature=0.3,
-            )
-        )
-        reply = (completion.choices[0].message.content or "").strip()
+        reply = _chat_completion_text(messages, temperature=0.3, max_tokens=2048)
         if not reply:
             raise HTTPException(502, "客服小幫手暫時忙碌中，請稍後再試")
         return reply
