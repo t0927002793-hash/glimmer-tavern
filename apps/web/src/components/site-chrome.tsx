@@ -63,18 +63,12 @@ export function SiteFooter() {
           </ul>
         </nav>
         <dl className="grid grid-cols-[5rem_1fr] gap-x-3 gap-y-1.5">
-          <dt>賣家名稱</dt>
-          <dd className="text-cream/90">{merchant.name}</dd>
           <dt>客服信箱</dt>
           <dd className="break-all text-cream/90">
             {merchant.email ? <a href={`mailto:${merchant.email}`}>{merchant.email}</a> : merchant.pending}
           </dd>
-          <dt>客服電話</dt>
-          <dd className="text-cream/90">{merchant.phone}</dd>
           <dt>服務時間</dt>
           <dd className="text-cream/90">{merchant.hours}</dd>
-          <dt>聯絡地址</dt>
-          <dd className="text-cream/90">{merchant.address}</dd>
         </dl>
       </div>
       <p className="border-t border-whisky/10 px-5 py-5 text-center text-xs text-mist">

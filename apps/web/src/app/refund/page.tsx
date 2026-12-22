@@ -43,7 +43,7 @@ export default function RefundPage() {
       <Section title="四、退款流程">
         <ol>
           <li>
-            請透過<Link href="/contact">聯絡我們</Link>頁面的客服信箱或電話提出，並提供訂單編號、付款時間與付款證明。
+            請透過<Link href="/contact">聯絡我們</Link>頁面的客服信箱提出，並提供訂單編號、付款時間與付款證明。
           </li>
           <li>我們確認符合退款情形後，於收到完整資料起 3 個工作天內完成退款作業。</li>
           <li>信用卡付款原則上退回原卡；轉帳付款退回您指定的本人帳戶。實際入帳時間依銀行或發卡機構作業而定。</li>

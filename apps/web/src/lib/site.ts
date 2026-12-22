@@ -13,11 +13,11 @@ const pending = "（待營運單位填寫）";
 
 export function getMerchant() {
   return {
-    name: readRuntimeEnv("MERCHANT_NAME") || pending,
+    // 對外只顯示品牌名稱，不顯示個人姓名或環境變數中的賣家全名
+    name: "微光酒館",
     email: readRuntimeEnv("SUPPORT_EMAIL") || "",
-    phone: readRuntimeEnv("SUPPORT_PHONE") || pending,
     hours: readRuntimeEnv("SUPPORT_HOURS") || pending,
-    address: readRuntimeEnv("MERCHANT_ADDRESS") || pending,
+    // 依營運者指示，前台不公開客服電話與聯絡地址
     pending,
   };
 }

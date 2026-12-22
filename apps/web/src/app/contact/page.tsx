@@ -6,10 +6,8 @@ export const metadata: Metadata = { title: "聯絡我們與賣家資訊" };
 export default function ContactPage() {
   const merchant = getMerchant();
   const rows = [
-    ["營運單位／賣家", merchant.name],
-    ["客服電話", merchant.phone],
+    ["品牌名稱", merchant.name],
     ["服務時間", merchant.hours],
-    ["聯絡地址", merchant.address],
     ["服務項目", "AI 情感對話策略分析與數位內容服務"],
   ];
   return (
