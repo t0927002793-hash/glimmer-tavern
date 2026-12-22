@@ -1,0 +1,39 @@
+# DOMAIN=localhost 時使用本機自簽憑證；填入正式網域後自動申請並續期 TLS 憑證
+{$DOMAIN:localhost} {
+	encode zstd gzip
+
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+	}
+
+	# 3 張 5MB 截圖加上表單欄位
+	request_body {
+		max_size 20MB
+	}
+
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+
+	handle /static/* {
+		reverse_proxy api:8000
+	}
+
+	redir /n8n /n8n/
+
+	handle_path /n8n/* {
+		basic_auth {
+			{$N8N_AUTH_USER} {$N8N_AUTH_HASH}
+		}
+		reverse_proxy n8n:5678 {
+			# 避免把 Basic Auth 憑證轉送給 n8n
+			header_up -Authorization
+		}
+	}
+
+	handle {
+		reverse_proxy web:3000
+	}
+}

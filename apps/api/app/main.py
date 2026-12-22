@@ -1,0 +1,657 @@
+"""《微光酒館》核心 API。"""
+
+import asyncio
+import hmac
+import logging
+import os
+import secrets
+import threading
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from typing import Literal
+
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from sqlalchemy import func, select, text, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from . import ai, newebpay, twqr
+from .config import AUDIO_DIR, QR_DIR, RECEIPT_DIR, settings
+from .db import (
+    REVENUE_OWNER,
+    LedgerEntry,
+    NewebPayAttempt,
+    Order,
+    PaymentReceipt,
+    SessionLocal,
+    SevenDayPass,
+    WalletAccount,
+    get_db,
+    init_db,
+    utcnow,
+)
+from .ledger import (
+    PLANS,
+    TAIPEI,
+    SettleResult,
+    TransactionAlreadyUsed,
+    random_code,
+    reserve_pass_usage,
+    settle_payment,
+)
+from .security import (
+    ADMIN_COOKIE,
+    ADMIN_TTL,
+    authorized_order,
+    client_ip,
+    create_admin_session,
+    current_order,
+    limiter,
+    read_image,
+    require_admin,
+    sha256_hex,
+    signed_audio_url,
+    verify_line_id_token,
+    verify_signed,
+)
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("glimmer")
+
+CONSENT_VERSION = "2026-12-23"
+MAX_RECEIPTS_PER_ORDER = 5
+LOCKED_SECTIONS = ["深度底牌拆解", "對方的真實顧慮", "3 組複製貼上回訊", "45 秒專屬語音錦囊"]
+_tts_lock = threading.Lock()
+
+
+# --- 生命週期 -------------------------------------------------------------
+
+
+def purge_receipts() -> None:
+    """刪除超過保存期限且已結案的付款截圖原檔（帳務紀錄保留）。"""
+    cutoff = utcnow() - timedelta(days=settings.receipt_retention_days)
+    with SessionLocal() as db:
+        expired = db.scalars(
+            select(PaymentReceipt).where(
+                PaymentReceipt.image_filename.is_not(None),
+                PaymentReceipt.status.in_(("APPROVED", "REJECTED")),
+                PaymentReceipt.created_at < cutoff,
+            )
+        ).all()
+        for receipt in expired:
+            (RECEIPT_DIR / receipt.image_filename).unlink(missing_ok=True)
+            receipt.image_filename = None
+        db.commit()
+
+
+async def _purge_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(purge_receipts)
+        except Exception:
+            log.exception("清除過期付款截圖失敗")
+        await asyncio.sleep(3600)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    settings.check()
+    init_db()
+    if not settings.admin_password:
+        log.warning("尚未設定 ADMIN_PASSWORD，管理後台停用中")
+    if settings.demo_mode:
+        log.warning("DEMO_MODE 已啟用：分析為示範資料，付款截圖一律轉人工")
+    task = asyncio.create_task(_purge_loop())
+    yield
+    task.cancel()
+
+
+app = FastAPI(title="Glimmer Tavern API", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+# 只公開收款碼目錄；語音屬付費內容，必須走簽章端點
+app.mount("/static/qr", StaticFiles(directory=QR_DIR), name="qr")
+
+
+@app.middleware("http")
+async def no_store(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+@app.get("/health")
+@app.get("/api/health")
+def health(db: Session = Depends(get_db)):
+    db.execute(text("select 1"))
+    return {"status": "ok"}
+
+
+# --- 對話分析 -------------------------------------------------------------
+
+
+def order_view(db: Session, order: Order) -> dict:
+    """唯一的訂單輸出點。未付款時完全不組裝付費欄位。"""
+    data = order.analysis
+    view = {
+        "order_no": order.order_no,
+        "status": order.status,
+        "plan_code": order.plan_code,
+        "amount": order.amount,
+        "preview": {
+            "relationship_temperature": data["relationship_temperature"],
+            "emotion_tags": data["emotion_tags"],
+            "diagnosis": data["preview_diagnosis"],
+            "safety_notice": data["safety_notice"],
+        },
+        "locked_sections": LOCKED_SECTIONS,
+    }
+    if order.status != "PAID":
+        latest = db.scalar(
+            select(PaymentReceipt)
+            .where(PaymentReceipt.order_no == order.order_no)
+            .order_by(PaymentReceipt.id.desc())
+            .limit(1)
+        )
+        if latest:
+            view["receipt"] = {"status": latest.status, "message": latest.message}
+        return view
+
+    view["locked_sections"] = []
+    view["report"] = {
+        "overview": data["overview"],
+        "subtext_cards": data["subtext_cards"],
+        "true_concerns": data["true_concerns"],
+        "signal": data["signal"],
+        "signal_reason": data["signal_reason"],
+        "replies": [
+            {"style": style, **data[key]}
+            for style, key in (
+                ("溫柔共鳴", "reply_gentle"),
+                ("微醺推拉", "reply_playful"),
+                ("直接破冰", "reply_direct"),
+            )
+        ],
+        "voice_script": data["voice_script"],
+    }
+    issued = db.scalar(select(SevenDayPass).where(SevenDayPass.source_order_no == order.order_no))
+    if issued:
+        view["pass"] = {
+            "code": issued.code,
+            "expires_at": issued.expires_at.isoformat(),
+            "daily_limit": settings.pass_daily_limit,
+        }
+    return view
+
+
+@app.post("/api/v1/analyze")
+def analyze(
+    request: Request,
+    images: list[UploadFile] = File(...),
+    relationship: str = Form("", max_length=60),
+    question: str = Form("", max_length=300),
+    pass_code: str = Form("", max_length=40),
+    line_id_token: str = Form("", max_length=4000),
+    db: Session = Depends(get_db),
+):
+    if not 1 <= len(images) <= 3:
+        raise HTTPException(400, "請上傳 1 到 3 張截圖")
+    pictures = [read_image(image) for image in images]
+    line_user_id = verify_line_id_token(line_id_token) if line_id_token else None
+
+    ip = client_ip(request)
+    active_pass = usage = None
+    history: list[str] = []
+    if pass_code.strip():
+        limiter.hit(f"pass:{ip}", 60, 3600, "嘗試次數過多，請稍後再試")
+        active_pass, usage = reserve_pass_usage(db, pass_code)
+        previous = db.scalars(
+            select(Order.analysis)
+            .where(Order.pass_id == active_pass.id)
+            .order_by(Order.created_at.desc())
+            .limit(3)
+        ).all()
+        history = [item["context_summary"] for item in reversed(previous)]
+        db.commit()
+    else:
+        limiter.hit(
+            f"analyze:{ip}", settings.free_analyze_per_ip_per_day, 86400, "今日免費試算次數已達上限，請明天再試"
+        )
+
+    try:
+        analysis = ai.analyze_chat(pictures, relationship.strip(), question.strip(), history)
+    except Exception:
+        if usage is not None:
+            db.delete(usage)
+            db.commit()
+        raise
+
+    token = secrets.token_urlsafe(32)
+    now = utcnow()
+    for _ in range(5):
+        order = Order(
+            order_no=f"GT{now.astimezone(TAIPEI):%Y%m%d}-{random_code(6)}",
+            access_token_hash=sha256_hex(token),
+            status="PENDING",
+            analysis=analysis.model_dump(mode="json", exclude={"is_chat_screenshot"}),
+            line_user_id=line_user_id,
+            created_at=now,
+        )
+        if active_pass is not None:
+            order.status = "PAID"
+            order.pass_id = active_pass.id
+            order.paid_channel = "PASS"
+            order.paid_at = now
+        db.add(order)
+        try:
+            db.flush()
+            if active_pass is not None:
+                account_id = db.scalar(select(WalletAccount.id).where(WalletAccount.owner_ref == REVENUE_OWNER))
+                db.add(
+                    LedgerEntry(
+                        account_id=account_id,
+                        ledger_type="CASH_TWD",
+                        entry_type="PASS_UNLOCK",
+                        order_no=order.order_no,
+                        amount=0,
+                        idempotency_key=f"unlock:{order.order_no}",
+                    )
+                )
+            db.commit()
+            break
+        except IntegrityError:
+            db.rollback()
+    else:
+        raise HTTPException(503, "系統忙碌中，請再試一次")
+    return {"access_token": token, "order": order_view(db, order)}
+
+
+@app.get("/api/v1/orders/{order_no}")
+def get_order(order: Order = Depends(current_order), db: Session = Depends(get_db)):
+    return order_view(db, order)
+
+
+# --- 結帳 -----------------------------------------------------------------
+
+
+class CheckoutRequest(BaseModel):
+    plan_code: Literal["SINGLE_199", "PASS_599"]
+    agree_terms: bool
+
+
+def twqr_panel() -> dict:
+    # 只取檔名，避免設定值造成路徑跳脫
+    filename = os.path.basename(settings.twqr_image_filename)
+    return {
+        "bank_name": settings.twqr_bank_name,
+        "account_last5": settings.twqr_account_last5 or None,
+        "image_url": f"/static/qr/{filename}" if (QR_DIR / filename).is_file() else None,
+    }
+
+
+@app.post("/api/v1/orders/{order_no}/checkout")
+def checkout(body: CheckoutRequest, order: Order = Depends(current_order), db: Session = Depends(get_db)):
+    if not body.agree_terms:
+        raise HTTPException(400, "請先閱讀並同意服務條款、隱私權政策與數位商品退款政策")
+    amount = PLANS[body.plan_code]["amount"]
+    now = utcnow()
+    changed = db.execute(
+        update(Order)
+        .where(Order.order_no == order.order_no, Order.status == "PENDING")
+        .values(plan_code=body.plan_code, amount=amount, consent_at=now, consent_version=CONSENT_VERSION)
+    ).rowcount
+    db.commit()
+    if not changed:
+        raise HTTPException(409, "訂單已付款或正在審核，無法變更方案")
+    return {
+        "order_no": order.order_no,
+        "plan_code": body.plan_code,
+        "plan_name": PLANS[body.plan_code]["name"],
+        "amount": amount,
+        "twqr": twqr_panel() if settings.twqr_enabled else None,
+        "newebpay": settings.newebpay_enabled and settings.newebpay_ready,
+    }
+
+
+def require_payable(order: Order) -> tuple[str, int]:
+    if order.status == "PAID":
+        raise HTTPException(409, "這筆訂單已完成付款")
+    if not order.consent_at or not order.plan_code or not order.amount:
+        raise HTTPException(409, "請先選擇方案並同意條款")
+    return order.plan_code, order.amount
+
+
+# --- 通道 1：TWQR 截圖驗單 --------------------------------------------------
+
+
+@app.post("/api/v1/payments/twqr/verify")
+def verify_twqr(
+    order_no: str = Form(..., max_length=32),
+    image: UploadFile = File(...),
+    x_access_token: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    if not settings.twqr_enabled:
+        raise HTTPException(403, "目前未開放此付款方式")
+    order = authorized_order(db, order_no, x_access_token)
+    plan_code, amount = require_payable(order)
+    content, mime = read_image(image)
+    digest = sha256_hex(content)
+
+    if db.scalar(select(PaymentReceipt.id).where(PaymentReceipt.image_sha256 == digest)):
+        raise HTTPException(409, "這張截圖已經使用過，無法重複驗證")
+    submitted = db.scalar(select(func.count()).where(PaymentReceipt.order_no == order_no))
+    if submitted >= MAX_RECEIPTS_PER_ORDER:
+        raise HTTPException(429, "上傳次數已達上限，請聯絡客服協助確認付款")
+
+    # 呼叫 AI 之前先以 UNIQUE 占用雜湊，並發重送同一張圖只有一個請求能繼續
+    filename = f"{digest}.{mime.split('/')[1]}"
+    receipt = PaymentReceipt(
+        order_no=order_no, image_sha256=digest, plan_code=plan_code, amount=amount, image_filename=filename
+    )
+    db.add(receipt)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "這張截圖已經使用過，無法重複驗證") from exc
+    (RECEIPT_DIR / filename).write_bytes(content)
+
+    reading = ai.read_receipt((content, mime))
+    decision = twqr.evaluate(reading, amount=amount, order_created_at=order.created_at, now=utcnow())
+    receipt.ai_result = reading.model_dump(mode="json") if reading else None
+    receipt.txn_time = decision.txn_time
+    db.commit()
+
+    if decision.status == "APPROVED":
+        # 同金額、同交易時間但序號不同，可能是序號誤讀的重複交易，交由人工判斷
+        lookalike = db.scalar(
+            select(PaymentReceipt.id).where(
+                PaymentReceipt.status == "APPROVED",
+                PaymentReceipt.txn_time == decision.txn_time,
+                PaymentReceipt.amount == amount,
+                PaymentReceipt.txn_fingerprint != decision.txn_fingerprint,
+            )
+        )
+        if lookalike:
+            decision.status, decision.message = "PENDING_MANUAL", "部分付款資訊需要確認，已轉由專人審核"
+
+    if decision.status == "APPROVED":
+        try:
+            settle_payment(
+                db,
+                order_no=order_no,
+                plan_code=plan_code,
+                amount=amount,
+                channel="TWQR",
+                payment_ref=digest,
+                receipt_id=receipt.id,
+                txn_fingerprint=decision.txn_fingerprint,
+            )
+        except TransactionAlreadyUsed:
+            decision.status, decision.message = "REJECTED", "這筆轉帳交易已用於其他訂單，無法重複使用"
+
+    if decision.status != "APPROVED":
+        receipt.status, receipt.message = decision.status, decision.message
+        if decision.status == "PENDING_MANUAL":
+            db.execute(
+                update(Order)
+                .where(Order.order_no == order_no, Order.status == "PENDING")
+                .values(status="PENDING_MANUAL")
+            )
+        db.commit()
+    log.info("TWQR 驗單 order=%s result=%s", order_no, decision.status)
+    db.expire_all()
+    return {
+        "result": decision.status,
+        "message": decision.message,
+        "order": order_view(db, db.get(Order, order_no)),
+    }
+
+
+# --- 通道 2：藍新金流 -------------------------------------------------------
+
+
+class NewebPayCreate(BaseModel):
+    order_no: str
+
+
+@app.post("/api/v1/payments/newebpay/create")
+def newebpay_create(
+    body: NewebPayCreate, x_access_token: str | None = Header(default=None), db: Session = Depends(get_db)
+):
+    if not settings.newebpay_enabled:
+        raise HTTPException(403, "目前未開放此付款方式")
+    if not settings.newebpay_ready:
+        raise HTTPException(503, "線上刷卡尚未設定完成，請改用其他付款方式")
+    order = authorized_order(db, body.order_no, x_access_token)
+    plan_code, amount = require_payable(order)
+    if order.status == "PENDING_MANUAL":
+        raise HTTPException(409, "轉帳截圖審核中，請勿重複付款")
+    # 藍新訂單編號只接受英數與底線且不可重複，因此每次嘗試都產生新編號
+    merchant_order_no = f"{order.order_no.replace('-', '_')}_{random_code(4)}"
+    db.add(
+        NewebPayAttempt(
+            merchant_order_no=merchant_order_no, order_no=order.order_no, plan_code=plan_code, amount=amount
+        )
+    )
+    db.commit()
+    return newebpay.build_form(merchant_order_no, amount, PLANS[plan_code]["name"])
+
+
+def process_newebpay(db: Session, trade_info: str, signature: str) -> str | None:
+    """驗簽、核對並入帳；付款成功回傳站內訂單編號，付款未成功回傳 None。"""
+    if not settings.newebpay_ready:
+        raise HTTPException(503, "金流尚未設定")
+    try:
+        payload = newebpay.parse_callback(trade_info, signature)
+    except newebpay.InvalidCallback as exc:
+        log.warning("藍新回呼拒絕：%s", exc)
+        raise HTTPException(400, "回呼驗證失敗") from exc
+
+    result = payload["Result"]
+    if payload.get("Status") != "SUCCESS":
+        log.info("藍新付款未成功：%s", payload.get("Status"))
+        return None
+    attempt = db.get(NewebPayAttempt, str(result.get("MerchantOrderNo", "")))
+    trade_no = str(result.get("TradeNo") or "")
+    if attempt is None or not trade_no or str(result.get("Amt")) != str(attempt.amount):
+        log.error("藍新回呼訂單或金額不符：%s", result.get("MerchantOrderNo"))
+        raise HTTPException(400, "訂單或金額不符")
+    outcome = settle_payment(
+        db,
+        order_no=attempt.order_no,
+        plan_code=attempt.plan_code,
+        amount=attempt.amount,
+        channel="NEWEBPAY",
+        payment_ref=trade_no,
+    )
+    if outcome is SettleResult.DUPLICATE_PAYMENT:
+        log.error("訂單 %s 重複付款，需退款（藍新交易 %s）", attempt.order_no, trade_no)
+    return attempt.order_no
+
+
+@app.post("/api/v1/payments/newebpay/notify")
+def newebpay_notify(
+    TradeInfo: str = Form(...), TradeSha: str = Form(...), db: Session = Depends(get_db)  # noqa: N803
+):
+    process_newebpay(db, TradeInfo, TradeSha)
+    return Response("OK", media_type="text/plain")
+
+
+@app.post("/api/v1/payments/newebpay/return")
+def newebpay_return(
+    TradeInfo: str = Form(""), TradeSha: str = Form(""), db: Session = Depends(get_db)  # noqa: N803
+):
+    try:
+        order_no = process_newebpay(db, TradeInfo, TradeSha)
+    except HTTPException:
+        order_no = None
+    query = f"order={order_no}&payment=success" if order_no else "payment=failed"
+    # 303：將藍新的 POST 轉為 GET，不在網址放任何權杖
+    return RedirectResponse(f"{settings.site_url}/app?{query}", status_code=303)
+
+
+# --- 語音錦囊 -------------------------------------------------------------
+
+
+@app.post("/api/v1/orders/{order_no}/tts")
+def create_tts(order: Order = Depends(current_order)):
+    if order.status != "PAID":
+        raise HTTPException(402, "完成付款後即可收聽語音錦囊")
+    path = AUDIO_DIR / f"{order.order_no}.mp3"
+    if not path.is_file():
+        # 逐一生成並在鎖內重查，確保同一訂單不重複計費
+        with _tts_lock:
+            if not path.is_file():
+                temporary = path.with_suffix(".part")
+                temporary.write_bytes(ai.synthesize_speech(order.analysis["voice_script"]))
+                temporary.replace(path)
+    return {"audio_url": signed_audio_url(order.order_no)}
+
+
+@app.get("/api/v1/orders/{order_no}/audio")
+def get_audio(order_no: str, expires: int, signature: str, download: bool = False):
+    # <audio> 無法帶標頭，改用短效簽章網址；簽章只會發給已付款訂單
+    if not verify_signed(f"audio:{order_no}:{expires}", expires, signature):
+        raise HTTPException(403, "連結已失效，請重新整理頁面")
+    path = AUDIO_DIR / f"{order_no}.mp3"
+    if not path.is_file():
+        raise HTTPException(404, "找不到語音檔")
+    return FileResponse(
+        path,
+        media_type="audio/mpeg",
+        filename=f"glimmer-{order_no}.mp3",
+        content_disposition_type="attachment" if download else "inline",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+# --- 管理後台 -------------------------------------------------------------
+
+
+class AdminLogin(BaseModel):
+    password: str
+
+
+@app.post("/api/v1/admin/login")
+def admin_login(body: AdminLogin, request: Request, response: Response):
+    if not settings.admin_password:
+        raise HTTPException(503, "尚未設定 ADMIN_PASSWORD，管理後台停用中")
+    limiter.hit(f"admin:{client_ip(request)}", 10, 900, "嘗試次數過多，請 15 分鐘後再試")
+    if not hmac.compare_digest(body.password.encode(), settings.admin_password.encode()):
+        raise HTTPException(401, "密碼錯誤")
+    response.set_cookie(
+        ADMIN_COOKIE,
+        create_admin_session(),
+        max_age=ADMIN_TTL,
+        httponly=True,
+        samesite="strict",
+        secure=settings.site_url.startswith("https://"),
+        path="/api/v1/admin",
+    )
+    return {"ok": True}
+
+
+@app.post("/api/v1/admin/logout")
+def admin_logout(response: Response):
+    response.delete_cookie(ADMIN_COOKIE, path="/api/v1/admin")
+    return {"ok": True}
+
+
+@app.get("/api/v1/admin/overview", dependencies=[Depends(require_admin)])
+def admin_overview(db: Session = Depends(get_db)):
+    receipts = db.scalars(
+        select(PaymentReceipt)
+        # 待審核永遠排最前面，不會被較新的紀錄擠出清單
+        .order_by(PaymentReceipt.status.in_(("PENDING_MANUAL", "PROCESSING")).desc(), PaymentReceipt.id.desc())
+        .limit(100)
+    ).all()
+    paid_orders = db.scalar(
+        select(func.count()).where(LedgerEntry.entry_type == "CASH_IN", LedgerEntry.ledger_type == "CASH_TWD")
+    )
+    duplicates = db.scalars(select(LedgerEntry).where(LedgerEntry.entry_type == "DUPLICATE_PAYMENT")).all()
+    return {
+        "revenue": db.scalar(select(WalletAccount.balance).where(WalletAccount.owner_ref == REVENUE_OWNER)),
+        "paid_orders": paid_orders,
+        "duplicates": [
+            {"order_no": item.order_no, "amount": item.amount, "reference": item.idempotency_key}
+            for item in duplicates
+        ],
+        "receipts": [
+            {
+                "id": item.id,
+                "order_no": item.order_no,
+                "plan_code": item.plan_code,
+                "amount": item.amount,
+                "status": item.status,
+                "message": item.message,
+                "ai_result": item.ai_result,
+                "has_image": bool(item.image_filename),
+                "created_at": item.created_at.isoformat(),
+            }
+            for item in receipts
+        ],
+    }
+
+
+def get_receipt(receipt_id: int, db: Session = Depends(get_db)) -> PaymentReceipt:
+    receipt = db.get(PaymentReceipt, receipt_id)
+    if receipt is None:
+        raise HTTPException(404, "找不到這筆付款紀錄")
+    return receipt
+
+
+@app.get("/api/v1/admin/receipts/{receipt_id}/image", dependencies=[Depends(require_admin)])
+def admin_receipt_image(receipt: PaymentReceipt = Depends(get_receipt)):
+    path = RECEIPT_DIR / receipt.image_filename if receipt.image_filename else None
+    if path is None or not path.is_file():
+        raise HTTPException(404, "截圖已依保存期限刪除")
+    return FileResponse(path, headers={"X-Content-Type-Options": "nosniff"})
+
+
+@app.post("/api/v1/admin/receipts/{receipt_id}/approve", dependencies=[Depends(require_admin)])
+def admin_approve(receipt: PaymentReceipt = Depends(get_receipt), db: Session = Depends(get_db)):
+    if receipt.status == "APPROVED":
+        raise HTTPException(409, "這筆付款已經核准過")
+    try:
+        outcome = settle_payment(
+            db,
+            order_no=receipt.order_no,
+            plan_code=receipt.plan_code,
+            amount=receipt.amount,
+            channel="TWQR",
+            payment_ref=receipt.image_sha256,
+            receipt_id=receipt.id,
+            txn_fingerprint=twqr.fingerprint((receipt.ai_result or {}).get("transaction_ref")),
+        )
+    except TransactionAlreadyUsed as exc:
+        raise HTTPException(409, "此交易序號已用於其他訂單，請勿重複放行") from exc
+    return {"result": outcome}
+
+
+@app.post("/api/v1/admin/receipts/{receipt_id}/reject", dependencies=[Depends(require_admin)])
+def admin_reject(receipt: PaymentReceipt = Depends(get_receipt), db: Session = Depends(get_db)):
+    changed = db.execute(
+        update(PaymentReceipt)
+        .where(PaymentReceipt.id == receipt.id, PaymentReceipt.status.in_(("PENDING_MANUAL", "PROCESSING")))
+        .values(status="REJECTED", message="經人工確認未收到款項，請重新上傳或聯絡客服", reviewed_at=utcnow())
+    ).rowcount
+    if not changed:
+        db.rollback()
+        raise HTTPException(409, "這筆付款已經處理過")
+    waiting = db.scalar(
+        select(func.count()).where(
+            PaymentReceipt.order_no == receipt.order_no, PaymentReceipt.status == "PENDING_MANUAL"
+        )
+    )
+    if not waiting:
+        db.execute(
+            update(Order)
+            .where(Order.order_no == receipt.order_no, Order.status == "PENDING_MANUAL")
+            .values(status="PENDING")
+        )
+    db.commit()
+    return {"result": "REJECTED"}

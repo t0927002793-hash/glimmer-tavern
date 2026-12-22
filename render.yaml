@@ -1,0 +1,108 @@
+# ============================================================
+# 《微光酒館 Glimmer Tavern》Render 免費部署藍圖（Blueprint）
+# - 兩個免費 Web Service，月費 NT$0，自動配發原生 HTTPS 網址（*.onrender.com）
+# - glimmer-tavern-web：Next.js 官網，對外唯一入口
+# - glimmer-tavern-api：FastAPI 後端，由 web 在伺服器端轉送 /api/* 與 /static/*
+# - 本檔不含任何金鑰；sync: false 的欄位會在 Render 建立時提示填寫
+# 使用：Render Dashboard → New → Blueprint → 選擇本儲存庫
+# ============================================================
+services:
+  # ---------- 後端 FastAPI ----------
+  - type: web
+    name: glimmer-tavern-api
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r apps/api/requirements.txt
+    # 限流與語音鎖存在行程記憶體，必須維持單一 worker
+    startCommand: uvicorn app.main:app --app-dir apps/api --host 0.0.0.0 --port $PORT --workers 1 --proxy-headers --forwarded-allow-ips '*'
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: TZ
+        value: Asia/Taipei
+      - key: PYTHONUTF8
+        value: "1"
+      # 對外網址＝前端服務網址（藍新 NotifyURL／ReturnURL 由此組成，會經前端轉送到後端）
+      - key: NEXT_PUBLIC_SITE_URL
+        fromService:
+          type: web
+          name: glimmer-tavern-web
+          envVarKey: RENDER_EXTERNAL_URL
+      - key: DOMAIN
+        fromService:
+          type: web
+          name: glimmer-tavern-web
+          envVarKey: RENDER_EXTERNAL_HOSTNAME
+      # 簽章密鑰由 Render 自動產生，不需人工填寫
+      - key: JWT_SECRET
+        generateValue: true
+      # 訂單資料庫：免費主機的硬碟重啟即清空，正式收現請填 Supabase 免費 PostgreSQL 連線字串
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: DEMO_MODE
+        value: "false"
+      - key: PAYMENT_MODE
+        value: TWQR_AI
+      # 1.01＝關閉自動放行，所有轉帳截圖都由您在 /admin 核對富邦入帳後核准
+      - key: TWQR_MIN_CONFIDENCE
+        value: "1.01"
+      - key: TWQR_ACCOUNT_LAST5
+        sync: false
+      - key: TWQR_ACCOUNT_NAME
+        sync: false
+      - key: NEWEBPAY_ENV
+        value: sandbox
+      - key: NEWEBPAY_MERCHANT_ID
+        sync: false
+      - key: NEWEBPAY_HASH_KEY
+        sync: false
+      - key: NEWEBPAY_HASH_IV
+        sync: false
+
+  # ---------- 前端 Next.js ----------
+  - type: web
+    name: glimmer-tavern-web
+    runtime: node
+    plan: free
+    region: singapore
+    rootDir: apps/web
+    buildCommand: npm ci --no-fund --no-audit && npm run build
+    startCommand: npm run start -- -H 0.0.0.0 -p $PORT
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: 22.14.0
+      - key: TZ
+        value: Asia/Taipei
+      - key: NEXT_TELEMETRY_DISABLED
+        value: "1"
+      # 後端公開網址；Next.js 在建置時把 /api/* 與 /static/* 轉送到這裡
+      - key: API_ORIGIN
+        fromService:
+          type: web
+          name: glimmer-tavern-api
+          envVarKey: RENDER_EXTERNAL_URL
+      - key: NEXT_PUBLIC_SITE_URL
+        fromService:
+          type: web
+          name: glimmer-tavern-web
+          envVarKey: RENDER_EXTERNAL_URL
+      # 賣家資訊（藍新審核必看，需與藍新申請資料一致）
+      - key: NEXT_PUBLIC_MERCHANT_NAME
+        sync: false
+      - key: NEXT_PUBLIC_SUPPORT_EMAIL
+        sync: false
+      - key: NEXT_PUBLIC_SUPPORT_PHONE
+        sync: false
+      - key: NEXT_PUBLIC_SUPPORT_HOURS
+        sync: false
+      - key: NEXT_PUBLIC_MERCHANT_ADDRESS
+        sync: false
+      - key: PASS_DAILY_LIMIT
+        value: "10"

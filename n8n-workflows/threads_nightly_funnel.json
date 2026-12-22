@@ -1,0 +1,130 @@
+{
+  "id": "glimmerThreads01",
+  "name": "微光酒館｜每晚 22:00 Threads 情感金句導流",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Taipei"
+  },
+  "nodes": [
+    {
+      "id": "b1f3a6d0-0001-4c1e-9a01-000000000001",
+      "name": "每晚 22:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0],
+      "parameters": {
+        "rule": { "interval": [{ "field": "cronExpression", "expression": "0 22 * * *" }] }
+      }
+    },
+    {
+      "id": "b1f3a6d0-0002-4c1e-9a01-000000000002",
+      "name": "填寫設定",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [220, 0],
+      "notesInFlow": true,
+      "notes": "將 site_url 改為正式網址，threads_user_id 改為 Threads 使用者編號",
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "site_url", "name": "site_url", "type": "string", "value": "https://YOUR_DOMAIN" },
+            { "id": "threads_user_id", "name": "threads_user_id", "type": "string", "value": "YOUR_THREADS_USER_ID" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b1f3a6d0-0003-4c1e-9a01-000000000003",
+      "name": "產生情感金句",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 0],
+      "notesInFlow": true,
+      "notes": "建立 Header Auth 憑證：Name=Authorization，Value=Bearer 您的 OpenAI 金鑰",
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'gpt-4o', messages: [ { role: 'system', content: '你是微光酒館的深夜調酒師，用台灣繁體中文寫一則 Threads 貼文。80 到 140 字，談一個具體的聊天情境（例如已讀、慢回、再看看吧），給一個溫柔但有用的觀察，最後用一個問題邀請留言。不使用命理或超自然詞彙，不保證關係結果，不提供醫療或心理治療建議，不使用主題標籤，不放網址，只輸出貼文本身。' }, { role: 'user', content: '今天是 ' + $now.setZone('Asia/Taipei').toFormat('yyyy-MM-dd EEEE') + '，請寫今晚的貼文。' } ] }) }}",
+        "options": { "timeout": 60000 }
+      }
+    },
+    {
+      "id": "b1f3a6d0-0004-4c1e-9a01-000000000004",
+      "name": "組合貼文與導流連結",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, 0],
+      "parameters": {
+        "jsCode": "const config = $('填寫設定').first().json;\nconst quote = $input.first().json.choices[0].message.content.trim();\nconst link = `${config.site_url}/app`;\nconst footer = `\\n\\n把那段對話放上吧檯，先免費看初步診斷：\\n${link}`;\n// Threads 單則上限 500 字\nconst text = quote.slice(0, 500 - footer.length) + footer;\nreturn [{ json: { text, threads_user_id: config.threads_user_id } }];"
+      }
+    },
+    {
+      "id": "b1f3a6d0-0005-4c1e-9a01-000000000005",
+      "name": "Threads 建立貼文（預留）",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [880, 0],
+      "disabled": true,
+      "notesInFlow": true,
+      "notes": "取得 Threads API 權限後，建立 Header Auth 憑證（Authorization: Bearer Token）並啟用此節點",
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.threads.net/v1.0/{{ $json.threads_user_id }}/threads",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            { "name": "media_type", "value": "TEXT" },
+            { "name": "text", "value": "={{ $json.text }}" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b1f3a6d0-0006-4c1e-9a01-000000000006",
+      "name": "等待 30 秒（預留）",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1100, 0],
+      "disabled": true,
+      "webhookId": "b1f3a6d0-0006-4c1e-9a01-0000000000aa",
+      "parameters": { "amount": 30, "unit": "seconds" }
+    },
+    {
+      "id": "b1f3a6d0-0007-4c1e-9a01-000000000007",
+      "name": "Threads 發布（預留）",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, 0],
+      "disabled": true,
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.threads.net/v1.0/{{ $('組合貼文與導流連結').first().json.threads_user_id }}/threads_publish",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": { "parameters": [{ "name": "creation_id", "value": "={{ $json.id }}" }] },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "每晚 22:00": { "main": [[{ "node": "填寫設定", "type": "main", "index": 0 }]] },
+    "填寫設定": { "main": [[{ "node": "產生情感金句", "type": "main", "index": 0 }]] },
+    "產生情感金句": { "main": [[{ "node": "組合貼文與導流連結", "type": "main", "index": 0 }]] },
+    "組合貼文與導流連結": { "main": [[{ "node": "Threads 建立貼文（預留）", "type": "main", "index": 0 }]] },
+    "Threads 建立貼文（預留）": { "main": [[{ "node": "等待 30 秒（預留）", "type": "main", "index": 0 }]] },
+    "等待 30 秒（預留）": { "main": [[{ "node": "Threads 發布（預留）", "type": "main", "index": 0 }]] }
+  },
+  "pinData": {}
+}

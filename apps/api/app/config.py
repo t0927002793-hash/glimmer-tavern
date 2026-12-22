@@ -1,0 +1,115 @@
+"""集中設定：所有金鑰只從環境變數或專案根目錄的 .env 讀取。"""
+
+import os
+import secrets
+import tempfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT = Path(os.environ.get("GLIMMER_ROOT") or Path(__file__).resolve().parents[3]).resolve()
+DATA_DIR = ROOT / "data"
+RECEIPT_DIR = DATA_DIR / "receipts"
+TMP_DIR = DATA_DIR / "tmp"
+STATIC_DIR = ROOT / "static"
+AUDIO_DIR = STATIC_DIR / "audio"
+QR_DIR = STATIC_DIR / "qr"
+
+for _directory in (RECEIPT_DIR, TMP_DIR, AUDIO_DIR, QR_DIR):
+    _directory.mkdir(parents=True, exist_ok=True)
+
+# 上傳暫存檔不得落到專案以外的系統暫存區
+tempfile.tempdir = str(TMP_DIR)
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=ROOT / ".env", env_file_encoding="utf-8", extra="ignore", env_ignore_empty=True
+    )
+
+    domain: str = "localhost"
+    next_public_site_url: str = "http://localhost:3000"
+    admin_password: str = ""
+    jwt_secret: str = ""
+    database_url: str = "sqlite:///./data/glimmer.db"
+
+    openai_api_key: str = ""
+    openai_vision_model: str = "gpt-4o"
+    openai_tts_model: str = "tts-1"
+    openai_tts_voice: str = "nova"
+    demo_mode: bool = False
+
+    payment_mode: str = "TWQR_AI"
+    pass_daily_limit: int = 10
+    free_analyze_per_ip_per_day: int = 20
+
+    twqr_bank_name: str = "台北富邦銀行"
+    twqr_account_last5: str = ""
+    twqr_account_name: str = ""
+    twqr_image_filename: str = "fubon_twqr.png"
+    twqr_window_before_minutes: int = 10
+    twqr_window_after_minutes: int = 1440
+    twqr_min_confidence: float = 0.85
+    receipt_retention_days: int = 30
+
+    newebpay_env: str = "sandbox"
+    newebpay_merchant_id: str = ""
+    newebpay_hash_key: str = ""
+    newebpay_hash_iv: str = ""
+    newebpay_payment_methods: str = "CREDIT,VACC"
+
+    next_public_liff_id: str = ""
+
+    @property
+    def is_local(self) -> bool:
+        site_host = urlparse(self.next_public_site_url).hostname
+        return self.domain in ("localhost", "127.0.0.1") and site_host in ("localhost", "127.0.0.1")
+
+    @property
+    def site_url(self) -> str:
+        return self.next_public_site_url.rstrip("/")
+
+    @property
+    def twqr_enabled(self) -> bool:
+        return self.payment_mode in ("TWQR_AI", "BOTH")
+
+    @property
+    def newebpay_enabled(self) -> bool:
+        return self.payment_mode in ("NEWEBPAY", "BOTH")
+
+    @property
+    def newebpay_ready(self) -> bool:
+        return (
+            bool(self.newebpay_merchant_id)
+            and len(self.newebpay_hash_key.encode()) == 32
+            and len(self.newebpay_hash_iv.encode()) == 16
+        )
+
+    @property
+    def resolved_database_url(self) -> str:
+        url = self.database_url
+        if url.startswith("sqlite:///./"):
+            return f"sqlite:///{(ROOT / url.removeprefix('sqlite:///./')).as_posix()}"
+        for prefix in ("postgresql://", "postgres://"):
+            if url.startswith(prefix):
+                return "postgresql+psycopg://" + url.removeprefix(prefix)
+        return url
+
+    def check(self) -> None:
+        """啟動檢查：設定錯誤時立即以清楚訊息中止，不帶病上線。"""
+        if self.payment_mode not in ("TWQR_AI", "NEWEBPAY", "BOTH"):
+            raise RuntimeError("PAYMENT_MODE 只能是 TWQR_AI、NEWEBPAY 或 BOTH")
+        if self.newebpay_env not in ("sandbox", "production"):
+            raise RuntimeError("NEWEBPAY_ENV 只能是 sandbox 或 production")
+        if self.is_local:
+            # 本機未填時使用一次性隨機值；重啟後管理員需重新登入
+            self.jwt_secret = self.jwt_secret or secrets.token_urlsafe(48)
+            return
+        if len(self.jwt_secret) < 32:
+            raise RuntimeError("正式網域必須設定至少 32 字元的 JWT_SECRET")
+        if self.demo_mode:
+            raise RuntimeError("DEMO_MODE 只允許在 localhost 使用，正式網域請設為 false")
+
+
+settings = Settings()

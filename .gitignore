@@ -1,0 +1,51 @@
+# Internal dispatch orders & reports stay local, never pushed
+_dispatch/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Runtime data (SQLite, 付款截圖, n8n, Caddy 憑證) 與專案內快取
+data/
+.cache/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Frontend
+node_modules/
+.next/
+out/
+dist/
+build/
+.turbo/
+*.tsbuildinfo
+
+# Generated runtime media & uploads
+static/audio/*.mp3
+static/audio/*.wav
+static/uploads/*
+!static/audio/.gitkeep
+!static/qr/.gitkeep
+
+# 收款碼屬個人收款資訊，不進版控
+static/qr/*
+!static/qr/.gitkeep
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+*.log

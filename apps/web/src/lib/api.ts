@@ -1,0 +1,69 @@
+export type PlanCode = "SINGLE_199" | "PASS_599";
+
+export type Reply = { style: string; message: string; reason: string; timing: string };
+
+export type Report = {
+  overview: string;
+  subtext_cards: { quote: string; surface: string; subtext: string }[];
+  true_concerns: string[];
+  signal: "GREEN" | "YELLOW" | "RED";
+  signal_reason: string;
+  replies: Reply[];
+  voice_script: string;
+};
+
+export type Order = {
+  order_no: string;
+  status: "PENDING" | "PENDING_MANUAL" | "PAID";
+  plan_code: PlanCode | null;
+  amount: number | null;
+  preview: {
+    relationship_temperature: number;
+    emotion_tags: string[];
+    diagnosis: string;
+    safety_notice: string | null;
+  };
+  locked_sections: string[];
+  receipt?: { status: string; message: string | null };
+  report?: Report;
+  pass?: { code: string; expires_at: string; daily_limit: number };
+};
+
+export type Checkout = {
+  order_no: string;
+  plan_code: PlanCode;
+  plan_name: string;
+  amount: number;
+  twqr: { bank_name: string; account_last5: string | null; image_url: string | null } | null;
+  newebpay: boolean;
+};
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
+export async function api<T>(path: string, init: RequestInit = {}, token?: string): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (token) headers.set("X-Access-Token", token);
+  if (typeof init.body === "string") headers.set("Content-Type", "application/json");
+  let response: Response;
+  try {
+    response = await fetch(`/api/v1${path}`, { ...init, headers });
+  } catch {
+    throw new ApiError("網路連線不穩，請確認後再試一次", 0);
+  }
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = body?.detail;
+    throw new ApiError(typeof detail === "string" ? detail : "服務暫時無法使用，請稍後再試", response.status);
+  }
+  return body as T;
+}
+
+export const errorText = (error: unknown) =>
+  error instanceof ApiError ? error.message : "發生未預期的狀況，請稍後再試";
