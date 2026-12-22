@@ -65,6 +65,11 @@ def signed_audio_url(order_no: str) -> str:
     return f"/api/v1/orders/{order_no}/audio?expires={expires}&signature={sign(f'audio:{order_no}:{expires}')}"
 
 
+def signed_lounge_audio_url(clip_id: str) -> str:
+    expires = int(time.time()) + AUDIO_URL_TTL
+    return f"/api/v1/lounge/audio/{clip_id}?expires={expires}&signature={sign(f'lounge_audio:{clip_id}:{expires}')}"
+
+
 # --- 管理員 ---------------------------------------------------------------
 
 
@@ -122,6 +127,68 @@ def client_ip(request: Request) -> str:
             if first:
                 return first
     return request.client.host if request.client else "unknown"
+
+
+def get_ip_daily_count(db: Session, namespace: str, ip: str) -> int:
+    ip_hash = sha256_hex(f"{namespace}:{ip}")
+    today = utcnow().astimezone(_TAIPEI).date().isoformat()
+    existing = db.scalar(
+        select(IpDailyUsage.count).where(IpDailyUsage.ip_hash == ip_hash, IpDailyUsage.usage_date == today)
+    )
+    return int(existing or 0)
+
+
+def consume_ip_daily_quota(
+    db: Session,
+    namespace: str,
+    ip: str,
+    limit: int,
+    *,
+    status_code: int = 429,
+    detail: str | dict = "今日使用次數已達上限",
+) -> tuple[str, str, int]:
+    """通用資料庫級單一 IP 每日限流，跨 worker 與重啟共享。回傳 (ip_hash, usage_date, new_count)。"""
+    ip_hash = sha256_hex(f"{namespace}:{ip}")
+    today = utcnow().astimezone(_TAIPEI).date().isoformat()
+    if limit <= 0:
+        raise HTTPException(status_code, detail)
+    for _ in range(3):
+        updated = db.execute(
+            update(IpDailyUsage)
+            .where(
+                IpDailyUsage.ip_hash == ip_hash,
+                IpDailyUsage.usage_date == today,
+                IpDailyUsage.count < limit,
+            )
+            .values(count=IpDailyUsage.count + 1, updated_at=utcnow())
+        ).rowcount
+        if updated:
+            db.commit()
+            current = db.scalar(
+                select(IpDailyUsage.count).where(IpDailyUsage.ip_hash == ip_hash, IpDailyUsage.usage_date == today)
+            )
+            return ip_hash, today, int(current or 1)
+        existing = db.scalar(
+            select(IpDailyUsage).where(IpDailyUsage.ip_hash == ip_hash, IpDailyUsage.usage_date == today)
+        )
+        if existing is not None:
+            raise HTTPException(status_code, detail)
+        try:
+            db.add(IpDailyUsage(ip_hash=ip_hash, usage_date=today, count=1, updated_at=utcnow()))
+            db.commit()
+            return ip_hash, today, 1
+        except IntegrityError:
+            db.rollback()
+    raise HTTPException(status_code, detail)
+
+
+def refund_ip_daily_quota(db: Session, ip_hash: str, usage_date: str) -> None:
+    db.execute(
+        update(IpDailyUsage)
+        .where(IpDailyUsage.ip_hash == ip_hash, IpDailyUsage.usage_date == usage_date, IpDailyUsage.count > 0)
+        .values(count=IpDailyUsage.count - 1, updated_at=utcnow())
+    )
+    db.commit()
 
 
 def consume_free_trial_quota(db: Session, ip: str, limit: int) -> tuple[str, str]:

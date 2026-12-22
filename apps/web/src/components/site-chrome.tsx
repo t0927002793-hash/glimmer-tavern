@@ -25,11 +25,14 @@ export function SiteHeader() {
           <Mark />
           <span className="font-display text-lg font-semibold tracking-wider">微光酒館</span>
         </Link>
-        <nav aria-label="主要導覽" className="flex items-center gap-5 text-sm">
+        <nav aria-label="主要導覽" className="flex items-center gap-4 text-sm sm:gap-5">
+          <Link href="/lounge" className="font-medium text-amber hover:text-cream">
+            微醺包廂
+          </Link>
           <Link href="/#plans" className="hidden text-mist hover:text-cream sm:inline">
             方案與價格
           </Link>
-          <Link href="/contact" className="hidden text-mist hover:text-cream sm:inline">
+          <Link href="/contact" className="hidden text-mist hover:text-cream md:inline">
             聯絡我們
           </Link>
           <Link href="/app" className="btn-ghost text-sm">
@@ -45,14 +48,19 @@ export function SiteFooter() {
   const merchant = getMerchant();
   return (
     <footer className="mt-24 border-t border-whisky/10 bg-black/30">
-      <div className="mx-auto grid max-w-6xl gap-10 px-5 py-12 text-sm text-mist md:grid-cols-[1.3fr_1fr_1.5fr]">
+      <div className="mx-auto grid max-w-6xl gap-10 px-5 py-12 text-sm text-mist md:grid-cols-[1.2fr_0.9fr_1.6fr]">
         <div>
-          <p className="font-display text-base text-cream">微光酒館 Glimmer Tavern</p>
-          <p className="mt-2 max-w-xs">情感對話策略分析與數位內容服務</p>
+          <p className="font-display text-base text-cream">{merchant.name} Glimmer Tavern</p>
+          <p className="mt-2 max-w-xs">情感對話策略分析、AI 虛擬角色溝通演練與數位內容服務</p>
           <p className="mt-2 max-w-xs text-xs">「酒館」為品牌名稱，本站僅提供數位內容，未販售酒類或任何實體商品。</p>
         </div>
         <nav aria-label="條款與政策">
           <ul className="space-y-2">
+            <li>
+              <Link href="/lounge" className="hover:text-whisky">
+                微醺包廂
+              </Link>
+            </li>
             {legalLinks.map((link) => (
               <li key={link.href}>
                 <Link href={link.href} className="hover:text-whisky">
@@ -62,17 +70,26 @@ export function SiteFooter() {
             ))}
           </ul>
         </nav>
-        <dl className="grid grid-cols-[5rem_1fr] gap-x-3 gap-y-1.5">
-          <dt>客服信箱</dt>
-          <dd className="break-all text-cream/90">
-            {merchant.email ? <a href={`mailto:${merchant.email}`}>{merchant.email}</a> : merchant.pending}
-          </dd>
-          <dt>服務時間</dt>
-          <dd className="text-cream/90">{merchant.hours}</dd>
-        </dl>
+        <div className="space-y-1.5 text-cream/90">
+          <p>營運者：{merchant.operator}</p>
+          <p>
+            客服電話：
+            <a href={"tel:" + merchant.phone} className="hover:text-whisky">
+              {merchant.phone}
+            </a>
+          </p>
+          <p>聯絡地址：{merchant.address}</p>
+          <p className="break-all">
+            客服信箱：
+            <a href={"mailto:" + merchant.email} className="hover:text-whisky">
+              {merchant.email}
+            </a>
+          </p>
+          <p>服務時間：{merchant.hours}</p>
+        </div>
       </div>
       <p className="border-t border-whisky/10 px-5 py-5 text-center text-xs text-mist">
-        © {new Date().getFullYear()} 微光酒館 Glimmer Tavern
+        © {new Date().getFullYear()} {merchant.name} Glimmer Tavern
       </p>
     </footer>
   );

@@ -9,7 +9,7 @@ import { IMAGE_ACCEPT } from "./upload-form";
 
 const plans: { code: PlanCode; name: string; price: number; note: string }[] = [
   { code: "SINGLE_199", name: "單次完整報告", price: 199, note: "解鎖這段對話的完整分析與語音錦囊" },
-  { code: "PASS_599", name: "7 日通行證", price: 599, note: "解鎖這份報告，並在 7 日內繼續分析新對話" },
+  { code: "PASS_599", name: "7 日通行證", price: 599, note: "7 日內無限暢聊微醺包廂 ＋ 每日 10 次截圖深度分析與語音錦囊" },
 ];
 
 type Props = {

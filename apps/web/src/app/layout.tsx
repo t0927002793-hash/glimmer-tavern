@@ -1,13 +1,14 @@
 import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
 import { SiteFooter, SiteHeader } from "@/components/site-chrome";
+import { SupportWidget } from "@/components/support-widget";
 import { getSiteUrl } from "@/lib/site";
 import "./globals.css";
 
 // 賣家資訊於執行時讀取環境變數，因此不做靜態預先產生
 export const dynamic = "force-dynamic";
 
-const description = "上傳聊天截圖，取得對話潛台詞分析、情緒燈號、三組回訊建議與 45 秒語音錦囊。";
+const description = "上傳聊天截圖，取得對話潛台詞分析、情緒燈號、三組回訊建議與 45 秒語音錦囊，也可進入微醺包廂進行情境陪聊與對話演練。";
 
 export function generateMetadata(): Metadata {
   return {
@@ -32,6 +33,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
           {children}
         </main>
         <SiteFooter />
+        <SupportWidget />
       </body>
     </html>
   );

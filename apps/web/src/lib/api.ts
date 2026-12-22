@@ -10,6 +10,7 @@ export type Report = {
   signal_reason: string;
   replies: Reply[];
   voice_script: string;
+  compatibility_insight?: string | null;
 };
 
 export type Order = {
@@ -21,6 +22,9 @@ export type Order = {
     relationship_temperature: number;
     emotion_tags: string[];
     diagnosis: string;
+    hidden_clue_count?: number;
+    teaser_hook?: string;
+    has_compatibility_bonus?: boolean;
     safety_notice: string | null;
   };
   locked_sections: string[];
@@ -42,6 +46,7 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly payload?: unknown,
   ) {
     super(message);
   }
@@ -53,14 +58,20 @@ export async function api<T>(path: string, init: RequestInit = {}, token?: strin
   if (typeof init.body === "string") headers.set("Content-Type", "application/json");
   let response: Response;
   try {
-    response = await fetch(`/api/v1${path}`, { ...init, headers });
+    response = await fetch("/api/v1" + path, { ...init, headers });
   } catch {
     throw new ApiError("網路連線不穩，請確認後再試一次", 0);
   }
   const body = await response.json().catch(() => null);
   if (!response.ok) {
     const detail = body?.detail;
-    throw new ApiError(typeof detail === "string" ? detail : "服務暫時無法使用，請稍後再試", response.status);
+    const msg =
+      typeof detail === "string"
+        ? detail
+        : typeof detail?.message === "string"
+          ? detail.message
+          : "服務暫時無法使用，請稍後再試";
+    throw new ApiError(msg, response.status, detail);
   }
   return body as T;
 }

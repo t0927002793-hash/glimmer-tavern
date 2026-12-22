@@ -43,6 +43,7 @@ from .ledger import (
     random_code,
     reserve_pass_usage,
     settle_payment,
+    verify_active_pass,
 )
 from .security import (
     ADMIN_COOKIE,
@@ -50,14 +51,18 @@ from .security import (
     authorized_order,
     client_ip,
     consume_free_trial_quota,
+    consume_ip_daily_quota,
     create_admin_session,
     current_order,
+    get_ip_daily_count,
     limiter,
     refund_free_trial_quota,
+    refund_ip_daily_quota,
     read_image,
     require_admin,
     sha256_hex,
     signed_audio_url,
+    signed_lounge_audio_url,
     verify_line_id_token,
     verify_signed,
 )
@@ -147,6 +152,9 @@ def order_view(db: Session, order: Order) -> dict:
             "relationship_temperature": data["relationship_temperature"],
             "emotion_tags": data["emotion_tags"],
             "diagnosis": data["preview_diagnosis"],
+            "hidden_clue_count": data.get("hidden_clue_count", 3),
+            "teaser_hook": data.get("teaser_hook") or data["preview_diagnosis"],
+            "has_compatibility_bonus": bool(data.get("compatibility_insight")),
             "safety_notice": data["safety_notice"],
         },
         "locked_sections": LOCKED_SECTIONS,
@@ -178,6 +186,7 @@ def order_view(db: Session, order: Order) -> dict:
             )
         ],
         "voice_script": data["voice_script"],
+        "compatibility_insight": data.get("compatibility_insight"),
     }
     issued = db.scalar(select(SevenDayPass).where(SevenDayPass.source_order_no == order.order_no))
     if issued:
@@ -195,6 +204,8 @@ def analyze(
     images: list[UploadFile] = File(...),
     relationship: str = Form("", max_length=60),
     question: str = Form("", max_length=300),
+    user_zodiac: str = Form("", max_length=40),
+    partner_zodiac: str = Form("", max_length=40),
     pass_code: str = Form("", max_length=40),
     line_id_token: str = Form("", max_length=4000),
     db: Session = Depends(get_db),
@@ -223,7 +234,7 @@ def analyze(
         quota_key = consume_free_trial_quota(db, ip, settings.effective_free_trial_daily_limit)
 
     try:
-        analysis = ai.analyze_chat(pictures, relationship.strip(), question.strip(), history)
+        analysis = ai.analyze_chat(pictures, relationship.strip(), question.strip(), history, user_zodiac.strip(), partner_zodiac.strip())
     except Exception:
         if usage is not None:
             db.delete(usage)
@@ -828,3 +839,172 @@ def admin_export_csv(db: Session = Depends(get_db)):
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# --- 微醺包廂（一對一情境陪聊與對話演練） -----------------------------------
+
+
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class LoungeChatRequest(BaseModel):
+    role: Literal["bartender", "listener", "crush_sim"]
+    message: str
+    history: list[ChatTurn] = []
+    target_sample: str = ""
+    pass_code: str = ""
+
+
+class LoungePassVerifyRequest(BaseModel):
+    pass_code: str
+
+
+@app.get("/api/v1/lounge/status")
+def lounge_status(request: Request, db: Session = Depends(get_db)):
+    ip = client_ip(request)
+    limit = settings.lounge_free_messages_per_ip_per_day
+    used = get_ip_daily_count(db, "lounge", ip)
+    return {
+        "free_limit": limit,
+        "used_count": used,
+        "remaining_free": max(0, limit - used),
+        "roles": [
+            {"id": spec["id"], "name": spec["name"], "subtitle": spec["subtitle"]}
+            for spec in ai.LOUNGE_ROLES.values()
+        ],
+    }
+
+
+@app.post("/api/v1/lounge/verify-pass")
+def lounge_verify_pass(body: LoungePassVerifyRequest, request: Request, db: Session = Depends(get_db)):
+    limiter.hit(f"pass:{client_ip(request)}", 60, 3600, "嘗試次數過多，請稍後再試")
+    active = verify_active_pass(db, body.pass_code)
+    return {"valid": True, "code": active.code, "expires_at": active.expires_at.isoformat()}
+
+
+@app.post("/api/v1/lounge/chat")
+def lounge_chat_endpoint(body: LoungeChatRequest, request: Request, db: Session = Depends(get_db)):
+    message = body.message.strip()
+    if not message:
+        raise HTTPException(400, "請輸入想說的話")
+    if len(message) > 500:
+        raise HTTPException(400, "單則訊息請控制在 500 字以內")
+
+    ip = client_ip(request)
+    limit = settings.lounge_free_messages_per_ip_per_day
+    unlocked_by_pass = False
+    quota_key: tuple[str, str] | None = None
+    msg_index = 0
+
+    if body.pass_code.strip():
+        limiter.hit(f"pass:{ip}", 60, 3600, "嘗試次數過多，請稍後再試")
+        verify_active_pass(db, body.pass_code)
+        unlocked_by_pass = True
+        msg_index = len([t for t in body.history if t.role == "user"]) + 1
+    else:
+        paywall_detail = {
+            "message": f"今日 {limit} 句免費試聊已用完，升級 NT$599 七日數位陪伴通行證即可無限暢聊微醺包廂！",
+            "paywall_required": True,
+            "free_limit": limit,
+            "used_count": limit,
+        }
+        ip_hash, usage_date, msg_index = consume_ip_daily_quota(
+            db, "lounge", ip, limit, status_code=402, detail=paywall_detail
+        )
+        quota_key = (ip_hash, usage_date)
+
+    try:
+        reply = ai.lounge_chat(
+            body.role,
+            message,
+            [{"role": t.role, "content": t.content} for t in body.history[-10:]],
+            body.target_sample.strip(),
+        )
+    except Exception:
+        if quota_key is not None:
+            refund_ip_daily_quota(db, *quota_key)
+        raise
+
+    # 免費試聊第 3 句自動附贈一段 edge-tts 短語音體驗聲音溫度
+    audio_url: str | None = None
+    if not unlocked_by_pass and msg_index == 3:
+        clip_id = secrets.token_hex(12)
+        voice = ai.LOUNGE_ROLES[body.role]["voice"]
+        short_script = reply.replace("【吧檯教練小提示】", "，").strip()[:95]
+        try:
+            with _tts_lock:
+                audio_bytes = ai.synthesize_speech(short_script, voice=voice)
+                path = AUDIO_DIR / f"lounge-{clip_id}.mp3"
+                tmp = path.with_suffix(".part")
+                tmp.write_bytes(audio_bytes)
+                tmp.replace(path)
+            audio_url = signed_lounge_audio_url(clip_id)
+        except Exception:
+            log.warning("微醺包廂第 3 句短語音生成略過，仍回傳文字回覆", exc_info=True)
+
+    return {
+        "reply": reply,
+        "role": body.role,
+        "message_index": msg_index,
+        "free_limit": limit,
+        "remaining_free": None if unlocked_by_pass else max(0, limit - msg_index),
+        "unlocked_by_pass": unlocked_by_pass,
+        "audio_url": audio_url,
+        "paywall_required": False,
+    }
+
+
+@app.get("/api/v1/lounge/audio/{clip_id}")
+def get_lounge_audio(clip_id: str, expires: int, signature: str):
+    if not clip_id.isalnum() or not verify_signed(f"lounge_audio:{clip_id}:{expires}", expires, signature):
+        raise HTTPException(403, "語音連結已失效")
+    path = AUDIO_DIR / f"lounge-{clip_id}.mp3"
+    if not path.is_file():
+        raise HTTPException(404, "找不到語音檔")
+    return FileResponse(
+        path,
+        media_type="audio/mpeg",
+        filename=f"glimmer-lounge-{clip_id}.mp3",
+        content_disposition_type="inline",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+# --- 限流 AI 文字客服小幫手 -------------------------------------------------
+
+
+class SupportChatRequest(BaseModel):
+    message: str
+    history: list[ChatTurn] = []
+
+
+@app.post("/api/v1/support/chat")
+def support_chat_endpoint(body: SupportChatRequest, request: Request, db: Session = Depends(get_db)):
+    message = body.message.strip()
+    if not message:
+        raise HTTPException(400, "請輸入您想詢問的問題")
+    if len(message) > 300:
+        raise HTTPException(400, "問題請控制在 300 字以內")
+
+    ip = client_ip(request)
+    limit = settings.support_chat_per_ip_per_day
+    ip_hash, usage_date, used = consume_ip_daily_quota(
+        db,
+        "support",
+        ip,
+        limit,
+        status_code=429,
+        detail=f"今日客服小幫手提問次數已達上限（每日 {limit} 則），如需專人協助請來信 t0927002793@gmail.com",
+    )
+    try:
+        reply = ai.support_chat(message, [{"role": t.role, "content": t.content} for t in body.history[-6:]])
+    except Exception:
+        refund_ip_daily_quota(db, ip_hash, usage_date)
+        raise
+    return {
+        "reply": reply,
+        "remaining_today": max(0, limit - used),
+        "daily_limit": limit,
+    }

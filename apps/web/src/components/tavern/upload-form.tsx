@@ -21,6 +21,8 @@ export function UploadForm({ lineToken, onAnalyzed }: Props) {
   const [pictures, setPictures] = useState<Picture[]>([]);
   const [relationship, setRelationship] = useState("");
   const [question, setQuestion] = useState("");
+  const [userZodiac, setUserZodiac] = useState("");
+  const [partnerZodiac, setPartnerZodiac] = useState("");
   const [passCode, setPassCode] = useState("");
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -57,6 +59,8 @@ export function UploadForm({ lineToken, onAnalyzed }: Props) {
     pictures.forEach(({ file }) => form.append("images", file));
     form.set("relationship", relationship);
     form.set("question", question);
+    if (userZodiac.trim()) form.set("user_zodiac", userZodiac.trim());
+    if (partnerZodiac.trim()) form.set("partner_zodiac", partnerZodiac.trim());
     form.set("pass_code", passCode);
     form.set("line_id_token", lineToken.current);
     setError("");
@@ -180,6 +184,33 @@ export function UploadForm({ lineToken, onAnalyzed }: Props) {
           />
         </label>
 
+        <div className="grid gap-4 sm:grid-cols-2">
+          <label className="block">
+            <span className="mb-2 block text-sm font-semibold">
+              你的星座或生日 <span className="font-normal text-mist">選填・解鎖加贈契合度分析</span>
+            </span>
+            <input
+              className="field"
+              maxLength={40}
+              value={userZodiac}
+              onChange={(event) => setUserZodiac(event.target.value)}
+              placeholder="例如：天蠍座 或 1995/11/02"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-2 block text-sm font-semibold">
+              對方的星座或生日 <span className="font-normal text-mist">選填</span>
+            </span>
+            <input
+              className="field"
+              maxLength={40}
+              value={partnerZodiac}
+              onChange={(event) => setPartnerZodiac(event.target.value)}
+              placeholder="例如：水瓶座 或 02/10"
+            />
+          </label>
+        </div>
+
         <label className="block">
           <span className="mb-3 block font-semibold">
             7 日通行證代碼 <span className="text-sm font-normal text-mist">已購買者填寫，直接解鎖完整報告</span>
@@ -215,3 +246,4 @@ export function UploadForm({ lineToken, onAnalyzed }: Props) {
     </form>
   );
 }
+

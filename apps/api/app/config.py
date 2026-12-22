@@ -51,6 +51,8 @@ class Settings(BaseSettings):
     pass_daily_limit: int = 10
     free_trial_daily_limit: int | None = None
     free_analyze_per_ip_per_day: int = 3
+    lounge_free_messages_per_ip_per_day: int = 5
+    support_chat_per_ip_per_day: int = 10
     max_image_upload_mb: int = 5
 
     twqr_bank_name: str = "台北富邦銀行"

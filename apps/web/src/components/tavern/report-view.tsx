@@ -5,7 +5,15 @@ import { api, errorText, type Order, type Report } from "@/lib/api";
 import { CopyButton } from "./copy-button";
 
 export function PreviewCard({ preview }: { preview: Order["preview"] }) {
-  const { relationship_temperature: temperature, emotion_tags: tags, diagnosis, safety_notice: safety } = preview;
+  const {
+    relationship_temperature: temperature,
+    emotion_tags: tags,
+    diagnosis,
+    hidden_clue_count: clueCount = 3,
+    teaser_hook: teaserHook,
+    has_compatibility_bonus: hasCompatBonus,
+    safety_notice: safety,
+  } = preview;
   return (
     <section className="glass rounded-3xl p-6 sm:p-8" aria-labelledby="preview-title">
       <h1 id="preview-title" className="font-display text-2xl font-semibold">
@@ -35,7 +43,17 @@ export function PreviewCard({ preview }: { preview: Order["preview"] }) {
           </li>
         ))}
       </ul>
-      <p className="mt-6 text-lg leading-loose">{diagnosis}</p>
+      <div className="mt-6 rounded-2xl border border-amber/40 bg-amber/10 p-4 sm:p-5">
+        <p className="font-semibold text-amber">
+          偵測到 {clueCount} 個隱藏情緒訊號／潛在踩雷風險（解鎖查看完整避雷指南與 3 組高情商可直接複製回訊）
+        </p>
+        <p className="mt-2 text-sm leading-relaxed text-cream/90">{teaserHook || diagnosis}</p>
+      </div>
+      {hasCompatBonus && (
+        <p className="mt-4 rounded-2xl border border-whisky/30 bg-whisky/10 px-4 py-3 text-sm text-whisky">
+          已為你生成「雙方性格契合度與最佳傳訊破冰時段建議」加值區塊，解鎖完整報告即可查看。
+        </p>
+      )}
       {safety && (
         <p className="mt-6 rounded-2xl border border-red-300/40 bg-red-500/10 p-4 text-red-100">{safety}</p>
       )}
@@ -201,6 +219,15 @@ export function ReportView({ order, report, token }: { order: Order; report: Rep
         </div>
       </section>
 
+      {report.compatibility_insight && (
+        <section aria-labelledby="compatibility" className="glass rounded-3xl border-amber/35 p-6 sm:p-8">
+          <h2 id="compatibility" className="font-display text-2xl font-semibold text-amber">
+            雙方性格契合度與最佳傳訊破冰時段建議
+          </h2>
+          <p className="mt-4 text-lg leading-loose">{report.compatibility_insight}</p>
+        </section>
+      )}
+
       <section aria-labelledby="voice" className="glass rounded-3xl p-6 sm:p-8">
         <h2 id="voice" className="font-display text-2xl font-semibold">
           45 秒語音錦囊
@@ -219,3 +246,4 @@ export function ReportView({ order, report, token }: { order: Order; report: Rep
     </div>
   );
 }
+

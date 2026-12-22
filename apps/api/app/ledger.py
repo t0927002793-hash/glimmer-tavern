@@ -118,6 +118,16 @@ def settle_payment(
     return result
 
 
+def verify_active_pass(db: Session, code: str) -> SevenDayPass:
+    """驗證 7 日通行證是否有效（不扣截圖分析每日次數，供微醺包廂無限暢聊使用）。"""
+    active = db.scalar(select(SevenDayPass).where(SevenDayPass.code == code.strip().upper()))
+    if active is None:
+        raise HTTPException(403, "通行證代碼不正確")
+    if active.expires_at <= utcnow():
+        raise HTTPException(403, "通行證已到期")
+    return active
+
+
 def reserve_pass_usage(db: Session, code: str) -> tuple[SevenDayPass, PassUsage]:
     """驗證通行證並先占用一次額度；分析失敗時由呼叫端刪除該筆用量歸還。"""
     active = db.scalar(select(SevenDayPass).where(SevenDayPass.code == code.strip().upper()))
