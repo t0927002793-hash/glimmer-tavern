@@ -376,7 +376,7 @@ def lounge_chat(
             lambda: client().chat.completions.create(
                 model=settings.openai_vision_model,
                 messages=messages,
-                max_tokens=360,
+                max_tokens=2048,
                 temperature=0.8,
             )
         )
@@ -404,7 +404,7 @@ def support_chat(message: str, history: list[dict[str, str]]) -> str:
             lambda: client().chat.completions.create(
                 model=settings.openai_vision_model,
                 messages=messages,
-                max_tokens=260,
+                max_tokens=2048,
                 temperature=0.3,
             )
         )
