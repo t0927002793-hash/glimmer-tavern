@@ -15,7 +15,7 @@ from .db import REVENUE_OWNER, LedgerEntry, Order, PassUsage, PaymentReceipt, Se
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 PLANS = {
-    "SINGLE_199": {"name": "AI 情感對話策略分析報告", "amount": 199},
+    "SINGLE_199": {"name": "微光情感對話策略分析報告", "amount": 199},
     "PASS_599": {"name": "微光靈犀伴侶 7 日數位陪伴通行證", "amount": 599},
 }
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"

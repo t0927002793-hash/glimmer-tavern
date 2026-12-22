@@ -12,7 +12,7 @@ const description = "上傳聊天截圖，取得對話潛台詞分析、情緒�
 export function generateMetadata(): Metadata {
   return {
     metadataBase: new URL(getSiteUrl()),
-    title: { default: "微光酒館｜AI 情感對話策略分析", template: "%s｜微光酒館" },
+    title: { default: "微光酒館｜情感對話策略分析", template: "%s｜微光酒館" },
     description,
     openGraph: { title: "微光酒館 Glimmer Tavern", description, locale: "zh_TW", type: "website" },
   };

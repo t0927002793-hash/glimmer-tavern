@@ -205,7 +205,7 @@ export function ReportView({ order, report, token }: { order: Order; report: Rep
         <h2 id="voice" className="font-display text-2xl font-semibold">
           45 秒語音錦囊
         </h2>
-        <p className="mt-2 text-mist">戴上耳機，聽深夜調酒師對你說幾句話。語音由 AI 合成。</p>
+        <p className="mt-2 text-mist">戴上耳機，聽深夜調酒師對你說幾句話。</p>
         <VoicePlayer orderNo={order.order_no} token={token} />
         <details className="mt-6">
           <summary className="text-whisky">看文字版</summary>
@@ -214,7 +214,7 @@ export function ReportView({ order, report, token }: { order: Order; report: Rep
       </section>
 
       <p className="text-sm text-mist">
-        本報告由 AI 依截圖內容產生，僅供溝通參考，不代表對方真實想法，亦非醫療、心理諮商或法律意見。
+        本報告由微光酒館依截圖內容深度解讀，僅供溝通參考，不代表對方真實想法，亦非醫療、心理諮商或法律意見。
       </p>
     </div>
   );

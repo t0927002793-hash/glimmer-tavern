@@ -18,7 +18,7 @@ const faqs = [
   },
   {
     q: "分析結果一定準確嗎？",
-    a: "報告由 AI 根據截圖內容產生，提供的是溝通角度與回覆建議，不代表對方真實想法，也不保證任何關係結果。",
+    a: "報告由微光酒館依截圖內容深度解讀產生，提供的是溝通角度與回覆建議，不代表對方真實想法，也不保證任何關係結果。",
   },
   {
     q: "可以退款嗎？",
@@ -30,7 +30,7 @@ function Hero() {
   return (
     <section className="mx-auto grid max-w-6xl items-center gap-14 px-5 pt-14 pb-20 md:grid-cols-[1.1fr_1fr] md:pt-24">
       <div>
-        <p className="text-sm tracking-[0.2em] text-whisky">AI 情感對話策略分析</p>
+        <p className="text-sm tracking-[0.2em] text-whisky">情感對話策略分析</p>
         <h1 className="mt-4 font-display text-4xl leading-[1.3] font-semibold sm:text-5xl sm:leading-[1.3]">
           那句「再看看吧」，
           <br />
@@ -147,7 +147,7 @@ export default function HomePage() {
         </h2>
         <div className="mt-10 grid gap-6 md:grid-cols-2">
           <Plan
-            name="AI 情感對話策略分析報告"
+            name="微光情感對話策略分析報告"
             price={199}
             unit="單次"
             summary="為眼前這一段對話，找到下一句話。"

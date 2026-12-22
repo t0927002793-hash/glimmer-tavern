@@ -48,7 +48,7 @@ export function SiteFooter() {
       <div className="mx-auto grid max-w-6xl gap-10 px-5 py-12 text-sm text-mist md:grid-cols-[1.3fr_1fr_1.5fr]">
         <div>
           <p className="font-display text-base text-cream">微光酒館 Glimmer Tavern</p>
-          <p className="mt-2 max-w-xs">AI 情感對話策略分析與數位內容服務</p>
+          <p className="mt-2 max-w-xs">情感對話策略分析與數位內容服務</p>
           <p className="mt-2 max-w-xs text-xs">「酒館」為品牌名稱，本站僅提供數位內容，未販售酒類或任何實體商品。</p>
         </div>
         <nav aria-label="條款與政策">

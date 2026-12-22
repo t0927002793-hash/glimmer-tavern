@@ -205,7 +205,7 @@ export function UploadForm({ lineToken, onAnalyzed }: Props) {
           {passCode.trim() ? "使用通行證分析" : "免費看初步診斷"}
         </button>
         <p className="mt-4 text-sm text-mist">
-          送出即表示您有權使用這些截圖，並同意由第三方 AI 服務處理以產生分析。建議先遮蔽姓名與電話。詳見
+          送出即表示您有權使用這些截圖，並同意由第三方服務處理以產生分析。建議先遮蔽姓名與電話。詳見
           <Link href="/privacy" target="_blank" className="text-whisky underline underline-offset-4">
             隱私權政策
           </Link>

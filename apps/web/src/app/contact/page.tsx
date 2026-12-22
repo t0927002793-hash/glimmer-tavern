@@ -8,7 +8,7 @@ export default function ContactPage() {
   const rows = [
     ["品牌名稱", merchant.name],
     ["服務時間", merchant.hours],
-    ["服務項目", "AI 情感對話策略分析與數位內容服務"],
+    ["服務項目", "情感對話策略分析與數位內容服務"],
   ];
   return (
     <div className="mx-auto max-w-3xl px-5 pt-14">
