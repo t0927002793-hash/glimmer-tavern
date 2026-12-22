@@ -96,6 +96,13 @@ create table if not exists companion_memories (
 );
 create index if not exists ix_companion_memories_owner_ref on companion_memories (owner_ref);
 
+-- 可由管理後台修改的設定（key = twqr_image_data_url：收款碼圖片）
+create table if not exists app_settings (
+    key        varchar(80) primary key,
+    value      text not null,
+    updated_at timestamptz not null default now()
+);
+
 -- Supabase 會把 public schema 開放給匿名金鑰，因此全部啟用 RLS 且不建立任何 policy：
 -- 只有後端使用的資料表擁有者連線可存取。
 alter table seven_day_passes   enable row level security;
@@ -106,3 +113,4 @@ alter table payment_receipts   enable row level security;
 alter table wallet_accounts    enable row level security;
 alter table wallet_ledger      enable row level security;
 alter table companion_memories enable row level security;
+alter table app_settings       enable row level security;

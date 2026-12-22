@@ -17,6 +17,7 @@ export function getMerchant() {
   };
 }
 
-export const getSiteUrl = () => env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000";
+// 與後端 config.py 相同順序：手動設定 → Render 自動配發 → 本機
+export const getSiteUrl = () => env.NEXT_PUBLIC_SITE_URL || env.RENDER_EXTERNAL_URL || "http://localhost:3000";
 export const getLiffId = () => env.NEXT_PUBLIC_LIFF_ID || "";
 export const getPassDailyLimit = () => env.PASS_DAILY_LIMIT || "10";

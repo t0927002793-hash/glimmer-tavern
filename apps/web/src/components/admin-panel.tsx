@@ -26,7 +26,11 @@ type Receipt = {
   created_at: string;
 };
 
+type QrImage = { source: "database" | "environment" | "file"; url: string };
+
 type Overview = {
+  twqr_image: QrImage | null;
+  ephemeral_storage: boolean;
   revenue: number;
   paid_orders: number;
   duplicates: { order_no: string; amount: number; reference: string }[];
@@ -160,6 +164,79 @@ function ReceiptRow({ receipt, onAction }: { receipt: Receipt; onAction: (id: nu
   );
 }
 
+const qrSourceText = { database: "後台上傳", environment: "環境變數", file: "主機檔案" };
+
+function QrManager({ image, onChange }: { image: QrImage | null; onChange: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState("");
+
+  async function upload(file: File) {
+    const body = new FormData();
+    body.set("image", file);
+    setBusy(true);
+    setResult("");
+    try {
+      await api("/admin/twqr/image", { method: "POST", body });
+      await onChange();
+      setResult("已更換，結帳頁立即生效。請用手機掃描左側圖片，確認收款帳戶正確。");
+    } catch (error) {
+      setResult(errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="glass mt-8 grid gap-6 rounded-3xl p-6 sm:grid-cols-[10rem_1fr]" aria-labelledby="qr-title">
+      {image ? (
+        <Image
+          unoptimized
+          src={image.url}
+          alt="目前生效的收款碼"
+          width={160}
+          height={160}
+          className="h-auto w-40 rounded-xl bg-white p-2"
+        />
+      ) : (
+        <p className="grid size-40 place-items-center rounded-xl border border-dashed border-whisky/35 p-4 text-center text-sm text-mist">
+          尚未設定，客戶目前看不到收款碼
+        </p>
+      )}
+      <div>
+        <h2 id="qr-title" className="text-lg font-semibold">
+          富邦 TWQR 收款碼
+        </h2>
+        <p className="mt-2 text-sm text-mist">
+          {image && `目前使用：${qrSourceText[image.source]}。`}上傳的圖片會優先使用。支援 PNG、JPG、WEBP，5MB 以內。
+        </p>
+        <label
+          className={`btn-ghost mt-4 text-sm has-focus-visible:outline-2 has-focus-visible:outline-amber ${
+            busy ? "pointer-events-none opacity-60" : ""
+          }`}
+        >
+          <input
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            className="sr-only"
+            disabled={busy}
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (file) void upload(file);
+            }}
+          />
+          {busy ? "上傳中…" : image ? "更換收款碼" : "上傳收款碼"}
+        </label>
+        {result && (
+          <p role="status" className="mt-3 text-sm text-amber">
+            {result}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export function AdminPanel() {
   const [data, setData] = useState<Overview | null>(null);
   const [view, setView] = useState<"loading" | "login" | "ready">("loading");
@@ -220,6 +297,12 @@ export function AdminPanel() {
           登出
         </button>
       </div>
+      {data.ephemeral_storage && (
+        <p role="alert" className="mt-6 rounded-2xl border border-red-400/40 bg-red-500/10 p-5 text-red-100">
+          目前使用暫存資料庫，主機重啟後訂單、通行證與收款碼都會消失。正式收款前，請先將 DATABASE_URL 換成
+          Supabase 連線字串。
+        </p>
+      )}
       <dl className="mt-8 grid grid-cols-3 gap-4 border-y border-whisky/15 py-5">
         {[
           ["待審核", `${pending} 筆`],
@@ -249,6 +332,7 @@ export function AdminPanel() {
           </ul>
         </section>
       )}
+      <QrManager image={data.twqr_image} onChange={refresh} />
       {data.receipts.length === 0 ? (
         <p className="py-20 text-center text-mist">還沒有轉帳截圖。客戶上傳後會出現在這裡。</p>
       ) : (

@@ -15,7 +15,7 @@ AI 情感對話策略分析與數位內容服務。上傳聊天截圖，免費�
 需要 Node.js 22 以上與 Python 3.12。
 
 1. **填設定**：將 `.env.example` 複製成 `.env` 並填寫。還沒有 OpenAI 金鑰時，可先設 `DEMO_MODE=true` 看完整流程。
-2. **放收款碼**：將台北富邦 TWQR 圖片存成 `static/qr/fubon_twqr.png`。未放置時頁面會顯示佔位提示，不影響其他功能。
+2. **放收款碼**：啟動後到 `/admin` 上傳，或將圖片存成 `static/qr/fubon_twqr.png`。未設定時頁面會顯示佔位提示，不影響其他功能。
 3. **啟動**：在專案根目錄執行，完成後開啟 <http://localhost:3000>。
 
 ```powershell
@@ -38,22 +38,21 @@ powershell -ExecutionPolicy Bypass -File .\start-local.ps1
 
 ## 免費雲端部署（Render，月費 NT$0）
 
-不需自有網域或主機，使用 Render 免費方案原生配發的 HTTPS 網址。
+不需自有網域或主機。`render.yaml` 只建立一個免費服務 `glimmer-tavern`，單一容器同時執行 Next.js 與 FastAPI。
 
 1. 將本儲存庫推上 GitHub 私有儲存庫（`.env` 與 `_dispatch/` 已被 `.gitignore` 排除）。
-2. Render Dashboard → New → Blueprint → 連結該儲存庫，Render 會依 `render.yaml` 建立兩個免費服務：
-   - `glimmer-tavern-api`：FastAPI 後端，網址如 `https://glimmer-tavern-api.onrender.com`
-   - `glimmer-tavern-web`：Next.js 官網，網址如 `https://glimmer-tavern-web.onrender.com`，對外只使用這個網址
-3. 建立時依提示填寫 `sync: false` 欄位；`JWT_SECRET` 由 Render 自動產生。
+2. Render Dashboard → New → Blueprint → 連結該儲存庫並套用。
+3. 到服務的 Environment 填寫 `ADMIN_PASSWORD` 與 `NEXT_PUBLIC_*` 賣家資訊，存檔重啟後立即生效，不需重新建置。
+4. 開啟 `/admin` 上傳富邦收款碼。
 
-路由方式：瀏覽器與藍新只連到 web 網址。Next.js 在建置時依 `API_ORIGIN`（自動帶入 api 服務的公開網址）把 `/api/*` 與 `/static/*` 轉送到後端，因此不需要 Caddy，也不需要開放跨網域（CORS）。後端的 `NEXT_PUBLIC_SITE_URL` 自動帶入 web 網址，藍新 `NotifyURL` 會是 `https://glimmer-tavern-web.onrender.com/api/v1/payments/newebpay/notify`。
+運作方式：Next.js 監聽 Render 指定的 `$PORT`，並把 `/api/*` 與 `/static/*` 轉送到同容器的 FastAPI（`127.0.0.1:8000`）。任一程式結束，容器就會退出並由 Render 重啟。對外網址自動採用 Render 內建的 `RENDER_EXTERNAL_URL`，使用自有網域時再設定 `NEXT_PUBLIC_SITE_URL`。
 
 注意事項：
 
-- 免費服務閒置 15 分鐘會休眠，下次請求約需 1 分鐘喚醒。可用 UptimeRobot 每 5 分鐘呼叫 `https://glimmer-tavern-web.onrender.com/api/health`，一次同時喚醒前後端。
-- 每個工作區每月有 750 小時免費額度。兩個服務全月不休眠約需 1,488 小時，會超出額度而暫停，因此請勿讓兩個服務整月不休眠。
-- 免費服務沒有永久硬碟，重新部署或重啟後本機檔案會清空。正式收現前請將 `DATABASE_URL` 改為 Supabase 免費 PostgreSQL；付款截圖與語音檔仍存在暫存硬碟，重啟後會消失，語音可重新產生，截圖請以及時在富邦 App 核對為準。
-- 收款碼圖片不進版控。Render 可在 api 服務的 Environment → Secret Files 上傳 `fubon_twqr.png`（掛載於 `/etc/secrets/`），但程式只會讀取 `static/qr/`，需另外加上複製步驟才會顯示；在那之前結帳頁會顯示佔位提示。
+- 免費服務閒置 15 分鐘會休眠，下次請求約需 1 分鐘喚醒。要避免休眠，可用 UptimeRobot 每 5 分鐘呼叫 `/api/health`。
+- 每個工作區每月有 750 小時免費額度，只夠一個服務整月不休眠。
+- 免費服務沒有永久硬碟，重新部署、重啟或休眠都會清空本機檔案。**正式收現前必須將 `DATABASE_URL` 改為 Supabase PostgreSQL**，否則訂單、帳本與後台上傳的收款碼都會消失。
+- 付款截圖與語音檔即使改用 Supabase 仍存在暫存硬碟。語音可重新產生；付款請以富邦 App 的入帳紀錄為準。
 
 ## 金流切換
 

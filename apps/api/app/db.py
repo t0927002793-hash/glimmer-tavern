@@ -158,6 +158,16 @@ class CompanionMemory(Base):
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 
+class AppSetting(Base):
+    """可由管理後台修改、需跨重啟保留的設定。"""
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+
+
 _url = settings.resolved_database_url
 is_sqlite = _url.startswith("sqlite")
 engine = create_engine(
@@ -186,8 +196,8 @@ def get_db() -> Iterator[Session]:
 def init_db() -> None:
     if is_sqlite:
         Base.metadata.create_all(engine)
-    elif not inspect(engine).has_table("analysis_orders"):
-        # 直接執行 migration（含 RLS），避免由 ORM 建出未受 RLS 保護的表
+    elif set(Base.metadata.tables) - set(inspect(engine).get_table_names()):
+        # 缺任何一張表就執行可重複套用的 migration（含 RLS），避免由 ORM 建出未受 RLS 保護的表
         with engine.begin() as connection:
             connection.exec_driver_sql(MIGRATION_FILE.read_text(encoding="utf-8"))
     with SessionLocal() as session:

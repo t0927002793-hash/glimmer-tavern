@@ -6,10 +6,8 @@ import type { NextConfig } from "next";
 const rootEnv = path.resolve(process.cwd(), "../../.env");
 if (existsSync(rootEnv)) process.loadEnvFile(rootEnv);
 
-// 後端位址：本機與 Docker 用 API_INTERNAL_URL；Render 由 render.yaml 帶入 API_ORIGIN（後端服務的 https 網址）
-const rawApi = (process.env.API_INTERNAL_URL || process.env.API_ORIGIN || "http://127.0.0.1:8000").trim();
-// 只填主機名稱（例如 xxx.onrender.com）時自動補上 https://
-const api = (/^https?:\/\//i.test(rawApi) ? rawApi : `https://${rawApi}`).replace(/\/+$/, "");
+// 建置時寫入轉送規則。本機與 Render 單一容器都在同一台機器；docker compose 以 API_INTERNAL_URL 指向 api 容器
+const api = process.env.API_INTERNAL_URL || "http://127.0.0.1:8000";
 
 const securityHeaders = [
   { key: "X-Content-Type-Options", value: "nosniff" },

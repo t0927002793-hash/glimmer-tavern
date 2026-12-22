@@ -22,6 +22,7 @@ IMAGE_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 ADMIN_COOKIE = "glimmer_admin"
 ADMIN_TTL = 12 * 3600
 AUDIO_URL_TTL = 6 * 3600
+_decode_lock = threading.Lock()
 
 
 def sha256_hex(value: bytes | str) -> str:
@@ -105,6 +106,10 @@ limiter = RateLimiter()
 
 
 def client_ip(request: Request) -> str:
+    # Render 前方的 Cloudflare 會覆寫此標頭；X-Forwarded-For 則可被用戶端偽造來繞過限流。
+    # 其他環境不經 Cloudflare，不可信任此標頭。
+    if settings.on_render and (ip := request.headers.get("cf-connecting-ip")):
+        return ip
     return request.client.host if request.client else "unknown"
 
 
@@ -112,12 +117,18 @@ def client_ip(request: Request) -> str:
 
 
 def read_image(upload: UploadFile) -> tuple[bytes, str]:
-    """回傳 (內容, MIME)；以實際檔案內容判斷格式，不信任副檔名與 Content-Type。"""
+    """讀取上傳檔並回傳 (內容, MIME)。"""
     content = upload.file.read(MAX_IMAGE_BYTES + 1)
+    return content, inspect_image(content)
+
+
+def inspect_image(content: bytes) -> str:
+    """回傳 MIME；以實際檔案內容判斷格式，不信任副檔名與 Content-Type。"""
     if len(content) > MAX_IMAGE_BYTES:
         raise HTTPException(413, "單張圖片不可超過 5MB")
     try:
-        with Image.open(io.BytesIO(content), formats=list(IMAGE_TYPES)) as image:
+        # 解碼大圖需上百 MB；逐一處理，避免同時上傳時撐爆 512MB 的免費主機
+        with _decode_lock, Image.open(io.BytesIO(content), formats=list(IMAGE_TYPES)) as image:
             mime = IMAGE_TYPES[image.format or ""]
             too_large = image.width * image.height > MAX_IMAGE_PIXELS
             if not too_large:
@@ -126,7 +137,7 @@ def read_image(upload: UploadFile) -> tuple[bytes, str]:
         raise HTTPException(415, "只接受完整的 PNG、JPG 或 WEBP 圖片") from exc
     if too_large:
         raise HTTPException(413, "圖片尺寸過大，請裁切後再上傳")
-    return content, mime
+    return mime
 
 
 def verify_line_id_token(id_token: str) -> str:

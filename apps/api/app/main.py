@@ -3,7 +3,6 @@
 import asyncio
 import hmac
 import logging
-import os
 import secrets
 import threading
 from contextlib import asynccontextmanager
@@ -12,14 +11,13 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import ai, newebpay, twqr
-from .config import AUDIO_DIR, QR_DIR, RECEIPT_DIR, settings
+from . import ai, newebpay, qr_image, twqr
+from .config import AUDIO_DIR, RECEIPT_DIR, settings
 from .db import (
     REVENUE_OWNER,
     LedgerEntry,
@@ -31,6 +29,7 @@ from .db import (
     WalletAccount,
     get_db,
     init_db,
+    is_sqlite,
     utcnow,
 )
 from .ledger import (
@@ -110,8 +109,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Glimmer Tavern API", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-# 只公開收款碼目錄；語音屬付費內容，必須走簽章端點
-app.mount("/static/qr", StaticFiles(directory=QR_DIR), name="qr")
+# 不掛載任何靜態目錄：收款碼與語音（付費內容）都由各自的端點提供
 
 
 @app.middleware("http")
@@ -281,14 +279,24 @@ class CheckoutRequest(BaseModel):
     agree_terms: bool
 
 
-def twqr_panel() -> dict:
-    # 只取檔名，避免設定值造成路徑跳脫
-    filename = os.path.basename(settings.twqr_image_filename)
+def twqr_panel(db: Session) -> dict:
+    image = qr_image.current(db)
     return {
         "bank_name": settings.twqr_bank_name,
         "account_last5": settings.twqr_account_last5 or None,
-        "image_url": f"/static/qr/{filename}" if (QR_DIR / filename).is_file() else None,
+        "image_url": image.url if image else None,
     }
+
+
+@app.get(qr_image.ENDPOINT)
+def twqr_qr_image(db: Session = Depends(get_db)):
+    """結帳頁與後台共用的收款碼圖片；收款碼本來就要給付款人看，因此不需登入。"""
+    image = qr_image.current(db)
+    if image is None:
+        raise HTTPException(404, "尚未設定收款碼")
+    if image.redirect_url:
+        return RedirectResponse(image.redirect_url, status_code=302)
+    return Response(image.content, media_type=image.mime, headers={"X-Content-Type-Options": "nosniff"})
 
 
 @app.post("/api/v1/orders/{order_no}/checkout")
@@ -310,7 +318,7 @@ def checkout(body: CheckoutRequest, order: Order = Depends(current_order), db: S
         "plan_code": body.plan_code,
         "plan_name": PLANS[body.plan_code]["name"],
         "amount": amount,
-        "twqr": twqr_panel() if settings.twqr_enabled else None,
+        "twqr": twqr_panel(db) if settings.twqr_enabled else None,
         "newebpay": settings.newebpay_enabled and settings.newebpay_ready,
     }
 
@@ -573,7 +581,11 @@ def admin_overview(db: Session = Depends(get_db)):
         select(func.count()).where(LedgerEntry.entry_type == "CASH_IN", LedgerEntry.ledger_type == "CASH_TWD")
     )
     duplicates = db.scalars(select(LedgerEntry).where(LedgerEntry.entry_type == "DUPLICATE_PAYMENT")).all()
+    image = qr_image.current(db)
     return {
+        "twqr_image": {"source": image.source, "url": image.url} if image else None,
+        # 免費主機的硬碟重啟即清空，後台需明確警告訂單不會保留
+        "ephemeral_storage": is_sqlite and settings.on_render,
         "revenue": db.scalar(select(WalletAccount.balance).where(WalletAccount.owner_ref == REVENUE_OWNER)),
         "paid_orders": paid_orders,
         "duplicates": [
@@ -595,6 +607,16 @@ def admin_overview(db: Session = Depends(get_db)):
             for item in receipts
         ],
     }
+
+
+@app.post("/api/v1/admin/twqr/image", dependencies=[Depends(require_admin)])
+def admin_upload_qr(request: Request, image: UploadFile = File(...), db: Session = Depends(get_db)):
+    content, _mime = read_image(image)
+    qr_image.save(db, content)
+    current = qr_image.current(db)
+    # 收款碼決定錢進誰的帳戶，每次更換都留下紀錄
+    log.warning("收款碼已由後台更換 ip=%s version=%s", client_ip(request), current.version)
+    return {"source": current.source, "url": current.url}
 
 
 def get_receipt(receipt_id: int, db: Session = Depends(get_db)) -> PaymentReceipt:

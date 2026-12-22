@@ -1,0 +1,13 @@
+# 只放行單一容器建置需要的檔案，其餘（.env、_dispatch、資料庫、收款碼）一律不進映像
+*
+!apps/web
+!apps/api/requirements.txt
+!apps/api/app
+!supabase
+!start-render.sh
+
+**/node_modules
+**/.next
+**/__pycache__
+**/*.tsbuildinfo
+**/.env*

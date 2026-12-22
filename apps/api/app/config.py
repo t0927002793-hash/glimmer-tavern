@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(os.environ.get("GLIMMER_ROOT") or Path(__file__).resolve().parents[3]).resolve()
@@ -28,8 +29,10 @@ class Settings(BaseSettings):
         env_file=ROOT / ".env", env_file_encoding="utf-8", extra="ignore", env_ignore_empty=True
     )
 
-    domain: str = "localhost"
-    next_public_site_url: str = "http://localhost:3000"
+    # 網址未填時依序採用 Render 自動配發的網址、本機；網域未填時取自網址
+    domain: str = ""
+    next_public_site_url: str = ""
+    render_external_url: str = ""
     admin_password: str = ""
     jwt_secret: str = ""
     database_url: str = "sqlite:///./data/glimmer.db"
@@ -48,6 +51,7 @@ class Settings(BaseSettings):
     twqr_account_last5: str = ""
     twqr_account_name: str = ""
     twqr_image_filename: str = "fubon_twqr.png"
+    twqr_image_data_url: str = ""
     twqr_window_before_minutes: int = 10
     twqr_window_after_minutes: int = 1440
     twqr_min_confidence: float = 0.85
@@ -60,6 +64,18 @@ class Settings(BaseSettings):
     newebpay_payment_methods: str = "CREDIT,VACC"
 
     next_public_liff_id: str = ""
+
+    @model_validator(mode="after")
+    def _derive_site(self) -> "Settings":
+        self.next_public_site_url = (
+            self.next_public_site_url or self.render_external_url or "http://localhost:3000"
+        )
+        self.domain = self.domain or urlparse(self.next_public_site_url).hostname or "localhost"
+        return self
+
+    @property
+    def on_render(self) -> bool:
+        return bool(self.render_external_url)
 
     @property
     def is_local(self) -> bool:
