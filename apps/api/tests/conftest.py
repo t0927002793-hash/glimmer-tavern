@@ -74,6 +74,10 @@ def configured(monkeypatch):
         monkeypatch.setattr(settings, name, value)
     monkeypatch.setattr(ai, "analyze_chat", lambda *args: ai.DEMO_ANALYSIS)
     security.limiter.clear()
+    with SessionLocal() as _db:
+        from app.db import IpDailyUsage
+        _db.query(IpDailyUsage).delete()
+        _db.commit()
 
 
 @pytest.fixture(scope="session")

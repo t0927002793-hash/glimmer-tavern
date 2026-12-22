@@ -38,14 +38,20 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./data/glimmer.db"
 
     openai_api_key: str = ""
-    openai_vision_model: str = "gpt-4o"
+    gemini_api_key: str = ""
+    openai_base_url: str = ""
+    openai_vision_model: str = "gemini-2.5-flash"
+    tts_provider: str = "edge"
+    edge_tts_voice: str = "zh-TW-HsiaoChenNeural"
     openai_tts_model: str = "tts-1"
     openai_tts_voice: str = "nova"
     demo_mode: bool = False
 
     payment_mode: str = "TWQR_AI"
     pass_daily_limit: int = 10
-    free_analyze_per_ip_per_day: int = 20
+    free_trial_daily_limit: int | None = None
+    free_analyze_per_ip_per_day: int = 3
+    max_image_upload_mb: int = 5
 
     twqr_bank_name: str = "台北富邦銀行"
     twqr_account_last5: str = ""
@@ -81,6 +87,16 @@ class Settings(BaseSettings):
     def is_local(self) -> bool:
         site_host = urlparse(self.next_public_site_url).hostname
         return self.domain in ("localhost", "127.0.0.1") and site_host in ("localhost", "127.0.0.1")
+
+    @property
+    def effective_api_key(self) -> str:
+        return self.openai_api_key or self.gemini_api_key
+
+    @property
+    def effective_free_trial_daily_limit(self) -> int:
+        if self.free_trial_daily_limit is not None:
+            return self.free_trial_daily_limit
+        return self.free_analyze_per_ip_per_day
 
     @property
     def site_url(self) -> str:

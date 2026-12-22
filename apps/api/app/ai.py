@@ -1,12 +1,17 @@
 """OpenAI 介接：對話截圖分析、轉帳截圖辨識、語音錦囊。"""
 
+import asyncio
 import base64
 import logging
+import random
+import time
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Literal, TypeVar
 
+import edge_tts
 from fastapi import HTTPException
-from openai import OpenAI, OpenAIError
+from openai import APIStatusError, OpenAI, OpenAIError, RateLimitError
 from pydantic import BaseModel, Field
 
 from .config import settings
@@ -82,14 +87,36 @@ confidence 要誠實：畫面模糊、翻拍、裁切或任何欄位不確定時
 
 
 @lru_cache
-def _client(api_key: str) -> OpenAI:
-    return OpenAI(api_key=api_key, timeout=90, max_retries=1)
+def _client(api_key: str, base_url: str) -> OpenAI:
+    return OpenAI(api_key=api_key, base_url=base_url or None, timeout=90, max_retries=0)
 
 
 def client() -> OpenAI:
-    if not settings.openai_api_key:
+    api_key = settings.effective_api_key
+    if not api_key:
         raise HTTPException(503, "分析服務尚未啟用，請稍後再試")
-    return _client(settings.openai_api_key)
+    return _client(api_key, settings.openai_base_url)
+
+
+def _is_retryable_error(exc: Exception) -> bool:
+    if isinstance(exc, RateLimitError):
+        return True
+    if isinstance(exc, APIStatusError) and exc.status_code in (429, 503):
+        return True
+    return False
+
+
+def _call_with_retry(fn: Callable[[], T], max_retries: int = 3, base_delay: float = 1.0) -> T:
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if not _is_retryable_error(exc) or attempt >= max_retries:
+                raise
+            delay = base_delay * (2**attempt) + random.uniform(0.0, 0.5)
+            log.warning("AI 服務暫時限流或忙碌（第 %d/%d 次重試，等待 %.2fs）：%s", attempt + 1, max_retries, delay, type(exc).__name__)
+            time.sleep(delay)
+    raise RuntimeError("unreachable")
 
 
 def _vision(schema: type[T], prompt: str, text: str, images: list[Image]) -> T:
@@ -97,10 +124,12 @@ def _vision(schema: type[T], prompt: str, text: str, images: list[Image]) -> T:
     for data, mime in images:
         url = f"data:{mime};base64,{base64.b64encode(data).decode()}"
         content.append({"type": "image_url", "image_url": {"url": url, "detail": "high"}})
-    completion = client().chat.completions.parse(
-        model=settings.openai_vision_model,
-        messages=[{"role": "system", "content": prompt}, {"role": "user", "content": content}],
-        response_format=schema,
+    completion = _call_with_retry(
+        lambda: client().chat.completions.parse(
+            model=settings.openai_vision_model,
+            messages=[{"role": "system", "content": prompt}, {"role": "user", "content": content}],
+            response_format=schema,
+        )
     )
     parsed = completion.choices[0].message.parsed
     if parsed is None:
@@ -128,7 +157,7 @@ def analyze_chat(images: list[Image], relationship: str, question: str, history:
 
 def read_receipt(image: Image) -> ReceiptReading | None:
     """辨識失敗回傳 None，由呼叫端轉人工審核。"""
-    if settings.demo_mode or not settings.openai_api_key:
+    if settings.demo_mode or not settings.effective_api_key:
         return None
     try:
         return _vision(ReceiptReading, RECEIPT_PROMPT, "請抄錄這張轉帳結果截圖的欄位。", [image])
@@ -137,10 +166,28 @@ def read_receipt(image: Image) -> ReceiptReading | None:
         return None
 
 
+async def _edge_tts_bytes(script: str, voice: str) -> bytes:
+    communicate = edge_tts.Communicate(text=script, voice=voice)
+    chunks: list[bytes] = []
+    async for chunk in communicate.stream():
+        if chunk.get("type") == "audio" and chunk.get("data"):
+            chunks.append(chunk["data"])
+    return b"".join(chunks)
+
+
 def synthesize_speech(script: str) -> bytes:
     if settings.demo_mode:
         # 45 秒靜音 MP3（32kbps 單聲道，每格 104 bytes）
         return (b"\xff\xfb\x10\xc0" + bytes(100)) * 1723
+    if settings.tts_provider.lower() == "edge":
+        try:
+            audio = asyncio.run(_edge_tts_bytes(script, settings.edge_tts_voice))
+            if not audio:
+                raise RuntimeError("edge-tts returned empty audio")
+            return audio
+        except Exception as exc:
+            log.error("edge-tts 語音生成失敗：%s", type(exc).__name__)
+            raise HTTPException(502, "語音錦囊生成忙碌中，請稍後再試一次") from exc
     try:
         response = client().audio.speech.create(
             model=settings.openai_tts_model,

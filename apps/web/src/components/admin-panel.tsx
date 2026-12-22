@@ -291,11 +291,19 @@ export function AdminPanel() {
   const pending = data.receipts.filter((item) => item.status === "PENDING_MANUAL").length;
   return (
     <div>
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="font-display text-3xl font-semibold">付款審核</h1>
-        <button type="button" onClick={() => void logout()} className="btn-ghost text-sm">
-          登出
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <a href="/api/v1/admin/export/json" download className="btn-ghost text-sm">
+            匯出帳本 JSON
+          </a>
+          <a href="/api/v1/admin/export/csv" download className="btn-ghost text-sm">
+            匯出帳本 CSV
+          </a>
+          <button type="button" onClick={() => void logout()} className="btn-ghost text-sm">
+            登出
+          </button>
+        </div>
       </div>
       {data.ephemeral_storage && (
         <p role="alert" className="mt-6 rounded-2xl border border-red-400/40 bg-red-500/10 p-5 text-red-100">

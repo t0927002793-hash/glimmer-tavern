@@ -168,6 +168,19 @@ class AppSetting(Base):
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
 
 
+class IpDailyUsage(Base):
+    """單一 IP 每日免費試算次數，跨 worker 與重啟共享（防刷爆帳單）。"""
+
+    __tablename__ = "ip_daily_usages"
+    __table_args__ = (UniqueConstraint("ip_hash", "usage_date"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ip_hash: Mapped[str] = mapped_column(String(64), index=True)
+    usage_date: Mapped[str] = mapped_column(String(10))
+    count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+
+
 _url = settings.resolved_database_url
 is_sqlite = _url.startswith("sqlite")
 engine = create_engine(

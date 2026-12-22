@@ -261,7 +261,8 @@ function TwqrPanel(props: {
           </li>
           <li>
             確認收款銀行為{info.bank_name}
-            {info.account_last5 && `，帳號末五碼 ${info.account_last5}`}。
+            {info.account_last5 && `，帳號末五碼 ${info.account_last5}`}
+            {info.account_name && `，戶名 ${info.account_name}`}。
           </li>
           <li>轉帳成功後截圖，需看得到金額、交易時間與交易序號。</li>
         </ol>

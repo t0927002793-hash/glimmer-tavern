@@ -34,7 +34,7 @@ export type Checkout = {
   plan_code: PlanCode;
   plan_name: string;
   amount: number;
-  twqr: { bank_name: string; account_last5: string | null; image_url: string | null } | null;
+  twqr: { bank_name: string; account_last5: string | null; account_name?: string | null; image_url: string | null } | null;
   newebpay: boolean;
 };
 

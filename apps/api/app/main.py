@@ -1,7 +1,10 @@
 """《微光酒館》核心 API。"""
 
 import asyncio
+import csv
 import hmac
+import io
+import json
 import logging
 import secrets
 import threading
@@ -46,9 +49,11 @@ from .security import (
     ADMIN_TTL,
     authorized_order,
     client_ip,
+    consume_free_trial_quota,
     create_admin_session,
     current_order,
     limiter,
+    refund_free_trial_quota,
     read_image,
     require_admin,
     sha256_hex,
@@ -213,10 +218,9 @@ def analyze(
         ).all()
         history = [item["context_summary"] for item in reversed(previous)]
         db.commit()
-    else:
-        limiter.hit(
-            f"analyze:{ip}", settings.free_analyze_per_ip_per_day, 86400, "今日免費試算次數已達上限，請明天再試"
-        )
+    quota_key: tuple[str, str] | None = None
+    if active_pass is None:
+        quota_key = consume_free_trial_quota(db, ip, settings.effective_free_trial_daily_limit)
 
     try:
         analysis = ai.analyze_chat(pictures, relationship.strip(), question.strip(), history)
@@ -224,6 +228,8 @@ def analyze(
         if usage is not None:
             db.delete(usage)
             db.commit()
+        if quota_key is not None:
+            refund_free_trial_quota(db, *quota_key)
         raise
 
     token = secrets.token_urlsafe(32)
@@ -284,6 +290,7 @@ def twqr_panel(db: Session) -> dict:
     return {
         "bank_name": settings.twqr_bank_name,
         "account_last5": settings.twqr_account_last5 or None,
+        "account_name": settings.twqr_account_name or None,
         "image_url": image.url if image else None,
     }
 
@@ -677,3 +684,147 @@ def admin_reject(receipt: PaymentReceipt = Depends(get_receipt), db: Session = D
         )
     db.commit()
     return {"result": "REJECTED"}
+
+
+@app.get("/api/v1/admin/export/json", dependencies=[Depends(require_admin)])
+def admin_export_json(db: Session = Depends(get_db)):
+    now = utcnow().astimezone(TAIPEI)
+    orders = db.scalars(select(Order).order_by(Order.created_at.desc())).all()
+    passes = db.scalars(select(SevenDayPass).order_by(SevenDayPass.id.desc())).all()
+    receipts = db.scalars(select(PaymentReceipt).order_by(PaymentReceipt.id.desc())).all()
+    accounts = db.scalars(select(WalletAccount).order_by(WalletAccount.id.asc())).all()
+    ledger = db.scalars(select(LedgerEntry).order_by(LedgerEntry.id.desc())).all()
+    payload = {
+        "exported_at": now.isoformat(),
+        "database": "sqlite" if is_sqlite else "postgresql",
+        "summary": {
+            "orders_count": len(orders),
+            "passes_count": len(passes),
+            "receipts_count": len(receipts),
+            "ledger_entries_count": len(ledger),
+            "revenue": db.scalar(select(WalletAccount.balance).where(WalletAccount.owner_ref == REVENUE_OWNER)) or 0,
+        },
+        "orders": [
+            {
+                "order_no": o.order_no,
+                "status": o.status,
+                "plan_code": o.plan_code,
+                "amount": o.amount,
+                "paid_channel": o.paid_channel,
+                "pass_id": o.pass_id,
+                "consent_version": o.consent_version,
+                "consent_at": o.consent_at.isoformat() if o.consent_at else None,
+                "paid_at": o.paid_at.isoformat() if o.paid_at else None,
+                "created_at": o.created_at.isoformat() if o.created_at else None,
+            }
+            for o in orders
+        ],
+        "passes": [
+            {
+                "id": p.id,
+                "code": p.code,
+                "source_order_no": p.source_order_no,
+                "starts_at": p.starts_at.isoformat(),
+                "expires_at": p.expires_at.isoformat(),
+                "created_at": p.created_at.isoformat(),
+            }
+            for p in passes
+        ],
+        "receipts": [
+            {
+                "id": r.id,
+                "order_no": r.order_no,
+                "plan_code": r.plan_code,
+                "amount": r.amount,
+                "status": r.status,
+                "message": r.message,
+                "txn_time": r.txn_time.isoformat() if r.txn_time else None,
+                "ai_result": r.ai_result,
+                "created_at": r.created_at.isoformat(),
+                "reviewed_at": r.reviewed_at.isoformat() if r.reviewed_at else None,
+            }
+            for r in receipts
+        ],
+        "wallet_accounts": [
+            {"id": a.id, "owner_ref": a.owner_ref, "ledger_type": a.ledger_type, "balance": a.balance}
+            for a in accounts
+        ],
+        "ledger_entries": [
+            {
+                "id": e.id,
+                "account_id": e.account_id,
+                "ledger_type": e.ledger_type,
+                "entry_type": e.entry_type,
+                "order_no": e.order_no,
+                "amount": e.amount,
+                "idempotency_key": e.idempotency_key,
+                "created_at": e.created_at.isoformat(),
+            }
+            for e in ledger
+        ],
+    }
+    filename = f"glimmer-tavern-backup-{now:%Y%m%d}.json"
+    return Response(
+        content=json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/v1/admin/export/csv", dependencies=[Depends(require_admin)])
+def admin_export_csv(db: Session = Depends(get_db)):
+    now = utcnow().astimezone(TAIPEI)
+    orders = db.scalars(select(Order).order_by(Order.created_at.desc())).all()
+    passes_by_order = {
+        p.source_order_no: p.code for p in db.scalars(select(SevenDayPass)).all()
+    }
+    receipts_by_order: dict[str, list[PaymentReceipt]] = {}
+    for r in db.scalars(select(PaymentReceipt).order_by(PaymentReceipt.id.desc())).all():
+        receipts_by_order.setdefault(r.order_no, []).append(r)
+    ledger_by_order: dict[str, list[LedgerEntry]] = {}
+    for e in db.scalars(select(LedgerEntry).order_by(LedgerEntry.id.desc())).all():
+        if e.order_no:
+            ledger_by_order.setdefault(e.order_no, []).append(e)
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "訂單編號",
+            "狀態",
+            "方案",
+            "金額(TWD)",
+            "付款管道",
+            "付款時間",
+            "7日通行碼",
+            "最新憑證狀態",
+            "帳本入帳筆數",
+            "帳本金額合計",
+            "建立時間",
+        ]
+    )
+    for o in orders:
+        r_list = receipts_by_order.get(o.order_no, [])
+        l_list = ledger_by_order.get(o.order_no, [])
+        writer.writerow(
+            [
+                o.order_no,
+                o.status,
+                o.plan_code or "",
+                o.amount if o.amount is not None else "",
+                o.paid_channel or "",
+                o.paid_at.astimezone(TAIPEI).isoformat() if o.paid_at else "",
+                passes_by_order.get(o.order_no, ""),
+                r_list[0].status if r_list else "",
+                len(l_list),
+                sum(e.amount for e in l_list),
+                o.created_at.astimezone(TAIPEI).isoformat() if o.created_at else "",
+            ]
+        )
+    filename = f"glimmer-tavern-ledger-{now:%Y%m%d}.csv"
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

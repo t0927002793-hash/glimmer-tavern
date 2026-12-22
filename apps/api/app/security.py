@@ -10,11 +10,17 @@ from collections import defaultdict, deque
 
 import httpx
 from fastapi import Depends, Header, HTTPException, Request, UploadFile
+from zoneinfo import ZoneInfo
+
 from PIL import Image
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .config import settings
-from .db import Order, get_db
+from .db import IpDailyUsage, Order, get_db, utcnow
+
+_TAIPEI = ZoneInfo("Asia/Taipei")
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
@@ -106,26 +112,78 @@ limiter = RateLimiter()
 
 
 def client_ip(request: Request) -> str:
-    # Render 前方的 Cloudflare 會覆寫此標頭；X-Forwarded-For 則可被用戶端偽造來繞過限流。
-    # 其他環境不經 Cloudflare，不可信任此標頭。
-    if settings.on_render and (ip := request.headers.get("cf-connecting-ip")):
-        return ip
+    # Render 前方的 Cloudflare 會提供 cf-connecting-ip；單一容器內 Next.js 代理會轉發 X-Forwarded-For。
+    # 非 Render 環境不信任代理標頭，防止偽造繞過限流。
+    if settings.on_render:
+        if ip := request.headers.get("cf-connecting-ip"):
+            return ip.strip()
+        if xff := request.headers.get("x-forwarded-for"):
+            first = xff.split(",")[0].strip()
+            if first:
+                return first
     return request.client.host if request.client else "unknown"
+
+
+def consume_free_trial_quota(db: Session, ip: str, limit: int) -> tuple[str, str]:
+    """資料庫級單一 IP 每日免費試算限流，跨 worker 與重啟共享。"""
+    ip_hash = sha256_hex(f"free_trial:{ip}")
+    today = utcnow().astimezone(_TAIPEI).date().isoformat()
+    msg = f"今日免費試算次數已達上限（每日 {limit} 次），請明天再試或升級方案"
+    if limit <= 0:
+        raise HTTPException(429, msg)
+    for _ in range(3):
+        updated = db.execute(
+            update(IpDailyUsage)
+            .where(
+                IpDailyUsage.ip_hash == ip_hash,
+                IpDailyUsage.usage_date == today,
+                IpDailyUsage.count < limit,
+            )
+            .values(count=IpDailyUsage.count + 1, updated_at=utcnow())
+        ).rowcount
+        if updated:
+            db.commit()
+            return ip_hash, today
+        existing = db.scalar(
+            select(IpDailyUsage).where(IpDailyUsage.ip_hash == ip_hash, IpDailyUsage.usage_date == today)
+        )
+        if existing is not None:
+            raise HTTPException(429, msg)
+        try:
+            db.add(IpDailyUsage(ip_hash=ip_hash, usage_date=today, count=1, updated_at=utcnow()))
+            db.commit()
+            return ip_hash, today
+        except IntegrityError:
+            db.rollback()
+    raise HTTPException(429, msg)
+
+
+def refund_free_trial_quota(db: Session, ip_hash: str, usage_date: str) -> None:
+    db.execute(
+        update(IpDailyUsage)
+        .where(IpDailyUsage.ip_hash == ip_hash, IpDailyUsage.usage_date == usage_date, IpDailyUsage.count > 0)
+        .values(count=IpDailyUsage.count - 1, updated_at=utcnow())
+    )
+    db.commit()
 
 
 # --- 上傳與 LINE 身分 -------------------------------------------------------
 
 
+def max_image_bytes() -> int:
+    return max(1, settings.max_image_upload_mb) * 1024 * 1024
+
+
 def read_image(upload: UploadFile) -> tuple[bytes, str]:
     """讀取上傳檔並回傳 (內容, MIME)。"""
-    content = upload.file.read(MAX_IMAGE_BYTES + 1)
+    content = upload.file.read(max_image_bytes() + 1)
     return content, inspect_image(content)
 
 
 def inspect_image(content: bytes) -> str:
     """回傳 MIME；以實際檔案內容判斷格式，不信任副檔名與 Content-Type。"""
-    if len(content) > MAX_IMAGE_BYTES:
-        raise HTTPException(413, "單張圖片不可超過 5MB")
+    if len(content) > max_image_bytes():
+        raise HTTPException(413, f"單張圖片不可超過 {settings.max_image_upload_mb}MB")
     try:
         # 解碼大圖需上百 MB；逐一處理，避免同時上傳時撐爆 512MB 的免費主機
         with _decode_lock, Image.open(io.BytesIO(content), formats=list(IMAGE_TYPES)) as image:
