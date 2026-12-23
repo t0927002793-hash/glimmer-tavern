@@ -139,3 +139,34 @@
     scroll-behavior: auto !important;
   }
 }
+
+@keyframes wave-bar {
+  0%, 100% {
+    transform: scaleY(0.32);
+    opacity: 0.6;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.wave-bar {
+  animation: wave-bar 1.25s ease-in-out infinite;
+  transform-origin: center;
+}
+
+@keyframes call-pulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.16);
+    opacity: 0.85;
+  }
+}
+
+.call-pulse {
+  animation: call-pulse 2.4s ease-in-out infinite;
+}

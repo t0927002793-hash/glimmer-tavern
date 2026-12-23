@@ -29,14 +29,14 @@ export function SiteHeader() {
           <Link href="/lounge" className="font-medium text-amber hover:text-cream">
             微醺包廂
           </Link>
-          <Link href="/#plans" className="hidden text-mist hover:text-cream sm:inline">
-            方案與價格
+          <Link href="/menu" className="text-mist hover:text-cream">
+            微光酒單
           </Link>
           <Link href="/contact" className="hidden text-mist hover:text-cream md:inline">
             聯絡我們
           </Link>
-          <Link href="/app" className="btn-ghost text-sm">
-            開始分析
+          <Link href="/lounge" className="btn-ghost text-sm">
+            進入包廂
           </Link>
         </nav>
       </div>
@@ -51,14 +51,18 @@ export function SiteFooter() {
       <div className="mx-auto grid max-w-6xl gap-10 px-5 py-12 text-sm text-mist md:grid-cols-[1.2fr_0.9fr_1.6fr]">
         <div>
           <p className="font-display text-base text-cream">{merchant.name} Glimmer Tavern</p>
-          <p className="mt-2 max-w-xs">情感對話策略分析、AI 虛擬角色溝通演練與數位內容服務</p>
-          <p className="mt-2 max-w-xs text-xs">「酒館」為品牌名稱，本站僅提供數位內容，未販售酒類或任何實體商品。</p>
+          <p className="mt-2 max-w-xs">深夜文字陪聊 × 微醺語音通話，今晚我在吧檯等你。</p>
         </div>
         <nav aria-label="條款與政策">
           <ul className="space-y-2">
             <li>
               <Link href="/lounge" className="hover:text-whisky">
                 微醺包廂
+              </Link>
+            </li>
+            <li>
+              <Link href="/menu" className="hover:text-whisky">
+                微光酒單
               </Link>
             </li>
             {legalLinks.map((link) => (

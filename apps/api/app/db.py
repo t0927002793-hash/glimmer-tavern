@@ -195,6 +195,27 @@ class EarlyBirdWaitlist(Base):
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
 
 
+
+class UserMemory(Base):
+    """VIP 熟客記憶保險箱：跨對話與通行證延續專屬稱呼、習慣、心事與角色私密筆記。"""
+
+    __tablename__ = "user_memories"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    visitor_id: Mapped[str] = mapped_column(String(80), index=True)
+    pass_code: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    role: Mapped[str] = mapped_column(String(24), default="bartender", index=True)
+    preferred_nickname: Mapped[str] = mapped_column(String(60), default="")
+    habits_and_preferences: Mapped[dict] = mapped_column(default=dict)
+    life_context_and_events: Mapped[dict] = mapped_column(default=dict)
+    emotional_triggers: Mapped[dict] = mapped_column(default=dict)
+    memory_notes: Mapped[dict] = mapped_column(default=dict)
+    last_chat_summary: Mapped[str] = mapped_column(Text, default="")
+    last_seen_at: Mapped[datetime] = mapped_column(default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+
+
 _url = settings.resolved_database_url
 is_sqlite = _url.startswith("sqlite")
 engine = create_engine(
@@ -227,6 +248,7 @@ def init_db() -> None:
         # 缺任何一張表就執行可重複套用的 migration（含 RLS），避免由 ORM 建出未受 RLS 保護的表
         with engine.begin() as connection:
             connection.exec_driver_sql(MIGRATION_FILE.read_text(encoding="utf-8"))
+        Base.metadata.create_all(engine, checkfirst=True)
     with SessionLocal() as session:
         exists = session.scalar(select(WalletAccount.id).where(WalletAccount.owner_ref == REVENUE_OWNER))
         if not exists:

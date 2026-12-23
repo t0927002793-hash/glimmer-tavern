@@ -69,6 +69,11 @@ export default function TermsPage() {
           47 條及民事訴訟法有關小額訴訟管轄之適用。
         </p>
       </Section>
+      <Section title="九、服務性質聲明">
+        <p>
+          本站「微光酒館」所提供者為 AI 虛擬角色數位情境陪伴服務，非實體酒類或餐飲販售，亦非真人隨機交友配對平台，全站不含成人色情內容。
+        </p>
+      </Section>
     </LegalPage>
   );
 }

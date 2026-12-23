@@ -3,13 +3,13 @@ import { Suspense } from "react";
 import { LoungeClient } from "@/components/lounge/lounge-client";
 
 export const metadata: Metadata = {
-  title: "微醺包廂｜一對一情境陪聊與對話演練",
-  description: "AI 虛擬角色溝通演練與數位情境陪伴服務（非真人隨機交友配對），提供三大駐店角色每日免費試聊 5 句。",
+  title: "微醺包廂｜深夜文字陪聊與語音通話",
+  description: "推開微光酒館微醺包廂暗門，選一個讓你放鬆的聲音，深夜文字陪聊或直接撥通貼耳語音電話。",
 };
 
 export default function LoungePage() {
   return (
-    <Suspense fallback={<div className="mx-auto max-w-5xl px-5 py-16 text-mist">正在開啟微醺包廂…</div>}>
+    <Suspense fallback={<div className="mx-auto max-w-5xl px-5 py-16 text-mist">正在推開微醺包廂暗門…</div>}>
       <LoungeClient />
     </Suspense>
   );

@@ -1140,10 +1140,19 @@ class LoungeChatRequest(BaseModel):
     history: list[ChatTurn] = []
     target_sample: str = ""
     pass_code: str = ""
+    visitor_id: str = ""
+    voice_call: bool = False
 
 
 class LoungePassVerifyRequest(BaseModel):
     pass_code: str
+    visitor_id: str = ""
+
+
+class LoungeGreetingRequest(BaseModel):
+    role: Literal["bartender", "listener", "crush_sim"] = "bartender"
+    visitor_id: str = ""
+    pass_code: str = ""
 
 
 @app.get("/api/v1/lounge/status")
@@ -1170,7 +1179,12 @@ def lounge_verify_pass(body: LoungePassVerifyRequest, request: Request, db: Sess
 
 
 @app.post("/api/v1/lounge/chat")
-def lounge_chat_endpoint(body: LoungeChatRequest, request: Request, db: Session = Depends(get_db)):
+def lounge_chat_endpoint(
+    body: LoungeChatRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     message = body.message.strip()
     if not message:
         raise HTTPException(400, "請輸入想說的話")
@@ -1200,21 +1214,56 @@ def lounge_chat_endpoint(body: LoungeChatRequest, request: Request, db: Session 
         )
         quota_key = (ip_hash, usage_date)
 
+    vid = body.visitor_id.strip()[:80]
+    pcode = body.pass_code.strip().upper()[:40] if unlocked_by_pass else ""
+    mem = (
+        memory_engine.get_or_create_memory(db, visitor_id=vid or pcode, role=body.role, pass_code=pcode)
+        if (vid or pcode)
+        else None
+    )
+    mem_ctx = memory_engine.format_memory_for_prompt(mem) if mem is not None else ""
+    history_payload = [{"role": t.role, "content": t.content} for t in body.history[-15:]]
+
     try:
-        reply = ai.lounge_chat(
-            body.role,
-            message,
-            [{"role": t.role, "content": t.content} for t in body.history[-10:]],
-            body.target_sample.strip(),
-        )
+        try:
+            inspect.signature(ai.lounge_chat).bind(
+                body.role, message, history_payload, body.target_sample.strip(), memory_context=mem_ctx
+            )
+            reply = ai.lounge_chat(
+                body.role, message, history_payload, body.target_sample.strip(), memory_context=mem_ctx
+            )
+        except (ValueError, TypeError):
+            reply = ai.lounge_chat(body.role, message, history_payload, body.target_sample.strip())
     except Exception:
         if quota_key is not None:
             refund_ip_daily_quota(db, *quota_key)
         raise
 
-    # 免費試聊第 3 句短語音：優先命中 SHA-256 磁碟快取（0 扣點），低點數或達日限自動切換預錄百搭彩蛋
+    # 語音通話模式防刷爆安全閥：免費訪客每日最多 2 句語音通話體驗；已付費通行證每日最多 30 句動態語音，超過或低於 15,000 點自動切預錄百搭彩蛋
+    voice_call_allowed = False
+    voice_call_force_preset = False
+    if body.voice_call:
+        if unlocked_by_pass:
+            paid_call_used = get_ip_daily_count(db, "lounge_call_paid", ip)
+            if paid_call_used < 30:
+                consume_ip_daily_quota(db, "lounge_call_paid", ip, 30, status_code=429, detail="今日語音通話次數已達上限")
+                voice_call_allowed = True
+            else:
+                voice_call_allowed = True
+                voice_call_force_preset = True
+        else:
+            free_call_detail = {
+                "message": "免費語音通話體驗已達 2 句上限，升級 NT$599 七日數位陪伴通行證即可每日暢享深夜語音電話！",
+                "paywall_required": True,
+                "free_limit": 2,
+                "used_count": 2,
+            }
+            consume_ip_daily_quota(db, "lounge_call_free", ip, 2, status_code=402, detail=free_call_detail)
+            voice_call_allowed = True
+
+    # 免費試聊第 3 句短語音 或 語音通話模式：優先命中 SHA-256 磁碟快取（0 扣點），低點數或達日限自動切換預錄百搭彩蛋
     audio_url: str | None = None
-    if not unlocked_by_pass and msg_index == 3:
+    if (not unlocked_by_pass and msg_index == 3) or voice_call_allowed:
         clip_id = secrets.token_hex(12)
         role_spec = ai.LOUNGE_ROLES[body.role]
         voice = role_spec["voice"]
@@ -1232,6 +1281,8 @@ def lounge_chat_endpoint(body: LoungeChatRequest, request: Request, db: Session 
                 audio_url = signed_lounge_audio_url(clip_id)
             else:
                 throttled, throttle_reason = elevenlabs_quota.should_throttle_lounge_tts(visitor_key=visitor_key)
+                if voice_call_force_preset:
+                    throttled, throttle_reason = True, "paid_daily_voice_cap"
                 if throttled:
                     log.info("微醺包廂第 3 句切換預錄百搭彩蛋（reason=%s, role=%s）", throttle_reason, body.role)
                     audio_url = elevenlabs_quota.pick_lounge_preset(body.role, seed_text=f"{visitor_key}:{short_script}")
@@ -1249,12 +1300,31 @@ def lounge_chat_endpoint(body: LoungeChatRequest, request: Request, db: Session 
                         tmp = path.with_suffix(".part")
                         tmp.write_bytes(audio_bytes)
                         tmp.replace(path)
-                    elevenlabs_quota.increment_daily_free_lounge_tts_count()
-                    elevenlabs_quota.mark_lounge_voice_triggered(visitor_key)
+                    if not unlocked_by_pass:
+                        elevenlabs_quota.increment_daily_free_lounge_tts_count()
+                        if not body.voice_call:
+                            elevenlabs_quota.mark_lounge_voice_triggered(visitor_key)
                     audio_url = signed_lounge_audio_url(clip_id)
         except Exception:
             log.warning("微醺包廂第 3 句短語音生成略過，切換預錄彩蛋", exc_info=True)
             audio_url = elevenlabs_quota.pick_lounge_preset(body.role, seed_text=f"{visitor_key}:{short_script}")
+
+    memory_updated = False
+    memory_teaser = ""
+    memory_snapshot = None
+    if mem is not None:
+        memory_updated, memory_teaser = memory_engine.quick_memory_hint(db, mem, message, msg_index)
+        memory_snapshot = memory_engine.serialize_memory(mem, body.role)
+        if msg_index in (3, 5) or (msg_index >= 3 and msg_index % 3 == 0) or memory_updated:
+            background_tasks.add_task(
+                memory_engine.extract_and_merge_memory_sync,
+                vid or pcode,
+                body.role,
+                pcode,
+                history_payload,
+                message,
+                reply,
+            )
 
     return {
         "reply": reply,
@@ -1265,6 +1335,9 @@ def lounge_chat_endpoint(body: LoungeChatRequest, request: Request, db: Session 
         "unlocked_by_pass": unlocked_by_pass,
         "audio_url": audio_url,
         "paywall_required": False,
+        "memory_updated": memory_updated,
+        "memory_teaser": memory_teaser,
+        "memory_snapshot": memory_snapshot,
     }
 
 

@@ -138,3 +138,22 @@ create table if not exists early_bird_waitlist (
 );
 create index if not exists ix_early_bird_waitlist_ip_hash on early_bird_waitlist (ip_hash);
 alter table early_bird_waitlist enable row level security;
+
+CREATE TABLE IF NOT EXISTS user_memories (
+    id SERIAL PRIMARY KEY,
+    visitor_id VARCHAR(80) NOT NULL,
+    pass_code VARCHAR(40),
+    role VARCHAR(24) NOT NULL DEFAULT 'bartender',
+    preferred_nickname VARCHAR(60) NOT NULL DEFAULT '',
+    habits_and_preferences JSONB NOT NULL DEFAULT '{}'::jsonb,
+    life_context_and_events JSONB NOT NULL DEFAULT '{}'::jsonb,
+    emotional_triggers JSONB NOT NULL DEFAULT '{}'::jsonb,
+    memory_notes JSONB NOT NULL DEFAULT '{}'::jsonb,
+    last_chat_summary TEXT NOT NULL DEFAULT '',
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_user_memories_visitor_id ON user_memories (visitor_id);
+CREATE INDEX IF NOT EXISTS idx_user_memories_pass_code ON user_memories (pass_code);
+CREATE INDEX IF NOT EXISTS idx_user_memories_role ON user_memories (role);

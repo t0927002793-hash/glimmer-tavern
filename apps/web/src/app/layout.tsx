@@ -2,18 +2,13 @@ import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
 import { SiteFooter, SiteHeader } from "@/components/site-chrome";
 import { SupportWidget } from "@/components/support-widget";
-import { getSiteUrl } from "@/lib/site";
 import "./globals.css";
 
-// 賣家資訊於執行時讀取環境變數，因此不做靜態預先產生
-export const dynamic = "force-dynamic";
-
-const description = "上傳聊天截圖，取得對話潛台詞分析、情緒燈號、三組回訊建議與 45 秒語音錦囊，也可進入微醺包廂進行情境陪聊與對話演練。";
-
 export function generateMetadata(): Metadata {
+  const description = "今晚不想一個人待著？推開微光酒館暗門，選一個讓你放鬆的聲音，深夜文字陪聊或直接撥通微醺語音電話。";
   return {
-    metadataBase: new URL(getSiteUrl()),
-    title: { default: "微光酒館｜情感對話策略分析", template: "%s｜微光酒館" },
+    metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL || "https://glimmer-tavern.onrender.com"),
+    title: { default: "微光酒館｜深夜文字陪聊 × 微醺語音通話", template: "%s｜微光酒館" },
     description,
     openGraph: { title: "微光酒館 Glimmer Tavern", description, locale: "zh_TW", type: "website" },
   };
