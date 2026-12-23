@@ -1,5 +1,6 @@
 import Link from "next/link";
-import { DemoVoiceButton } from "@/components/demo-voice-button";
+import { DualVoiceButtons } from "@/components/dual-voice-buttons";
+import { PersonaPicker } from "@/components/persona-picker";
 import { getPassDailyLimit } from "@/lib/site";
 
 const steps = [
@@ -65,13 +66,19 @@ function Hero() {
         <p className="mt-6 max-w-md text-lg text-mist">
           把聊天截圖放上吧檯。我們幫你看懂語氣、停頓與沒說出口的顧慮，也能直接進微醺包廂一對一模擬演練下一句怎麼回。
         </p>
-        <div className="mt-9 flex flex-wrap items-center gap-4">
+        <div className="mt-8">
+          <PersonaPicker />
+        </div>
+        <div className="mt-6 flex flex-wrap items-center gap-4">
           <Link href="/app" className="btn-primary text-lg">
             免費看初步診斷
           </Link>
           <Link href="/lounge" className="btn-ghost border-amber/40 text-amber hover:border-amber">
             進入微醺包廂（免費試聊 5 句）
           </Link>
+        </div>
+        <div className="mt-5">
+          <DualVoiceButtons />
         </div>
         <p className="mt-4 text-sm text-mist">免註冊，看完初步診斷或免費試聊再決定是否付費</p>
       </div>
@@ -148,6 +155,12 @@ function Plan(props: PlanProps) {
           </li>
         ))}
       </ul>
+      {!props.featured && (
+        <div className="mt-6 rounded-2xl border border-amber/25 bg-amber/[0.06] p-4">
+          <p className="mb-2.5 text-sm text-cream/90">先聽聽兩位調酒師的聲音：</p>
+          <DualVoiceButtons compact />
+        </div>
+      )}
       <p className="mt-7 mb-8 rounded-2xl bg-black/25 p-4 text-sm text-mist">
         <strong className="text-cream">交付方式：</strong>
         {props.delivery}
@@ -227,7 +240,7 @@ export default function HomePage() {
               先聽聽深夜調酒師的真實台灣女聲語音錦囊質感，再決定是否解鎖。
             </p>
           </div>
-          <DemoVoiceButton />
+          <DualVoiceButtons compact />
         </div>
         <div className="mt-10 grid gap-6 md:grid-cols-2">
           <Plan

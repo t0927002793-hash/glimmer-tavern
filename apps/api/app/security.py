@@ -60,8 +60,11 @@ def current_order(
     return authorized_order(db, order_no, x_access_token)
 
 
-def signed_audio_url(order_no: str) -> str:
+def signed_audio_url(order_no: str, voice: str = "") -> str:
     expires = int(time.time()) + AUDIO_URL_TTL
+    if voice in ("male", "female"):
+        signature = sign(f"audio:{order_no}:{expires}:{voice}")
+        return f"/api/v1/orders/{order_no}/audio?expires={expires}&signature={signature}&voice={voice}"
     return f"/api/v1/orders/{order_no}/audio?expires={expires}&signature={sign(f'audio:{order_no}:{expires}')}"
 
 

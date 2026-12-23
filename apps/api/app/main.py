@@ -7,7 +7,9 @@ import io
 import json
 import logging
 import secrets
+import inspect
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Literal
@@ -18,9 +20,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from . import ai, newebpay, qr_image, twqr
-from .config import AUDIO_DIR, RECEIPT_DIR, settings
+from .config import AUDIO_DIR, DATA_DIR, RECEIPT_DIR, settings
 from .db import (
     REVENUE_OWNER,
     LedgerEntry,
@@ -104,6 +107,7 @@ async def _purge_loop() -> None:
     while True:
         try:
             await asyncio.to_thread(purge_receipts)
+            await asyncio.to_thread(purge_pending_images)
         except Exception:
             log.exception("清除過期付款截圖失敗")
         await asyncio.sleep(3600)
@@ -146,6 +150,12 @@ def health(db: Session = Depends(get_db)):
     return {"status": "ok"}
 
 
+@app.get("/api/v1/health")
+def health_v1():
+    """輕量熱機端點：不查資料庫，秒回 200。"""
+    return {"status": "ok"}
+
+
 # --- 對話分析 -------------------------------------------------------------
 
 
@@ -167,6 +177,16 @@ def _build_reply_previews(data: dict) -> list[dict[str, str]]:
     previews: list[dict[str, str]] = []
     for idx, (style, key) in enumerate(REPLY_STYLES):
         raw_msg = ((data.get(key) or {}).get("message") or "").strip()
+        if data.get("_stage") == "preview":
+            # 免費初探只生成每組回訊開頭 6–8 字，直接作為預覽引子
+            previews.append(
+                {
+                    "style": style,
+                    "prefix": raw_msg[:8] or "先別急著",
+                    "masked_tail": _LOCKED_MASK_PLACEHOLDERS[idx % len(_LOCKED_MASK_PLACEHOLDERS)],
+                }
+            )
+            continue
         cut = min(7, max(6, len(raw_msg) // 3)) if len(raw_msg) > 8 else max(1, len(raw_msg) // 2)
         prefix = raw_msg[:cut] if raw_msg else "先別急著"
         previews.append(
@@ -214,7 +234,10 @@ def order_view(db: Session, order: Order) -> dict:
             view["receipt"] = {"status": latest.status, "message": latest.message}
         return view
 
+    if data.get("_stage") == "preview" or "overview" not in data:
+        data = ensure_full_report(db, order)
     view["locked_sections"] = []
+    view["advisor_persona"] = data.get("_advisor_persona") or "male"
     view["report"] = {
         "overview": data["overview"],
         "subtext_cards": data["subtext_cards"],
@@ -235,6 +258,128 @@ def order_view(db: Session, order: Order) -> dict:
     return view
 
 
+# --- 免費初探輕量化：完整報告延到解鎖後生成 --------------------------------
+
+PENDING_DIR = DATA_DIR / "pending"
+PENDING_TTL = timedelta(hours=24)  # 隱私權政策：聊天截圖僅供當次分析，24 小時內自動清除
+_full_report_locks: dict[str, threading.Lock] = {}
+_full_report_locks_guard = threading.Lock()
+
+
+def _save_pending_images(order_no: str, pictures: list[tuple[bytes, str]]) -> None:
+    """暫存壓縮後截圖供解鎖時補生成完整報告；失敗不影響免費初探。"""
+    try:
+        folder = PENDING_DIR / order_no
+        folder.mkdir(parents=True, exist_ok=True)
+        for idx, (content, _mime) in enumerate(pictures):
+            (folder / f"{idx}.img").write_bytes(content)
+    except Exception:
+        log.exception("暫存截圖失敗 order=%s", order_no)
+
+
+def _load_pending_images(order_no: str) -> list[tuple[bytes, str]]:
+    folder = PENDING_DIR / order_no
+    if not folder.is_dir():
+        return []
+    from .security import inspect_image
+
+    pictures = []
+    for path in sorted(folder.glob("*.img")):
+        content = path.read_bytes()
+        try:
+            pictures.append((content, inspect_image(content)))
+        except Exception:
+            continue
+    return pictures
+
+
+def _drop_pending_images(order_no: str) -> None:
+    folder = PENDING_DIR / order_no
+    if folder.is_dir():
+        for path in folder.glob("*"):
+            path.unlink(missing_ok=True)
+        folder.rmdir()
+
+
+def purge_pending_images() -> None:
+    if not PENDING_DIR.is_dir():
+        return
+    cutoff = time.time() - PENDING_TTL.total_seconds()
+    for folder in PENDING_DIR.iterdir():
+        try:
+            if folder.is_dir() and folder.stat().st_mtime < cutoff:
+                _drop_pending_images(folder.name)
+        except OSError:
+            continue
+
+
+def _fallback_full_report(data: dict) -> dict:
+    """截圖已清除且無法重看時，以免費初探內容組成完整報告，確保已付款訂單不會開不出報告。"""
+    diagnosis = data.get("preview_diagnosis") or ""
+    power = data.get("power_dynamic") or ""
+    mine = data.get("fatal_minefield") or ""
+    openers = {
+        "reply_gentle": "先接住對方的感受，再用輕鬆的一句把話題往前帶，不逼問答案。",
+        "reply_playful": "先留一點空白，用輕巧的反問把主導權拿回來，讓對方想接話。",
+        "reply_direct": "用帶笑意的一句化解尷尬，順便給對方一個好接的台階。",
+    }
+    full = dict(data)
+    full.update(
+        {
+            "overview": f"{diagnosis} {power}".strip(),
+            "subtext_cards": [],
+            "true_concerns": [mine] if mine else [],
+            "signal": "YELLOW",
+            "signal_reason": "先放慢節奏，避免照直覺追問或解釋，讓對方保有回應的空間。",
+            "voice_script": f"{diagnosis} {power} {mine} 今晚先別急著把話說滿，留一點空白，反而更容易讓對方靠近。".strip(),
+            "context_summary": diagnosis[:60],
+        }
+    )
+    for key, message in openers.items():
+        prefix = ((data.get(key) or {}).get("message") or "").strip()
+        full[key] = {"message": (prefix + "，" + message) if prefix else message, "reason": "降低對方壓力，保留餘韻。", "timing": "今晚對方較放鬆的時段"}
+    full.pop("_stage", None)
+    full.pop("_inputs", None)
+    return full
+
+
+def ensure_full_report(db: Session, order: Order) -> dict:
+    """已付款訂單若只有免費初探，補生成完整深度報告並存回資料庫。"""
+    with _full_report_locks_guard:
+        lock = _full_report_locks.setdefault(order.order_no, threading.Lock())
+    with lock:
+        db.refresh(order)
+        data = order.analysis or {}
+        if data.get("_stage") != "preview" and "overview" in data:
+            return data
+        inputs = data.get("_inputs") or {}
+        pictures = _load_pending_images(order.order_no)
+        full: dict | None = None
+        if pictures:
+            try:
+                result = ai.analyze_chat(
+                    pictures,
+                    inputs.get("relationship", ""),
+                    inputs.get("question", ""),
+                    list(inputs.get("history") or []),
+                    inputs.get("user_zodiac", ""),
+                    inputs.get("partner_zodiac", ""),
+                )
+                full = result.model_dump(mode="json", exclude={"is_chat_screenshot"})
+            except Exception:
+                log.exception("解鎖補生成完整報告失敗 order=%s", order.order_no)
+        if full is None:
+            if pictures:
+                raise HTTPException(503, "完整報告生成忙碌中，請稍後再重新整理一次")
+            full = _fallback_full_report(data)
+        full["_advisor_persona"] = data.get("_advisor_persona") or "male"
+        order.analysis = full
+        flag_modified(order, "analysis")
+        db.commit()
+        _drop_pending_images(order.order_no)
+        return full
+
+
 @app.post("/api/v1/analyze")
 def analyze(
     request: Request,
@@ -245,8 +390,10 @@ def analyze(
     partner_zodiac: str = Form("", max_length=40),
     pass_code: str = Form("", max_length=40),
     line_id_token: str = Form("", max_length=4000),
+    advisor_persona: str = Form("male", max_length=10),
     db: Session = Depends(get_db),
 ):
+    persona = "female" if advisor_persona.strip().lower() == "female" else "male"
     if not 1 <= len(images) <= 3:
         raise HTTPException(400, "請上傳 1 到 3 張截圖")
     pictures = [read_image(image) for image in images]
@@ -271,7 +418,32 @@ def analyze(
         quota_key = consume_free_trial_quota(db, ip, settings.effective_free_trial_daily_limit)
 
     try:
-        analysis = ai.analyze_chat(pictures, relationship.strip(), question.strip(), history, user_zodiac.strip(), partner_zodiac.strip())
+        if active_pass is not None:
+            # 通行證已付款：直接生成完整報告
+            analysis = ai.analyze_chat(pictures, relationship.strip(), question.strip(), history, user_zodiac.strip(), partner_zodiac.strip())
+            stored = analysis.model_dump(mode="json", exclude={"is_chat_screenshot"})
+        else:
+            # 免費初探：只生成輕量欄位，完整報告留到解鎖後
+            preview = ai.analyze_preview(
+                pictures, relationship.strip(), question.strip(), history, user_zodiac.strip(), partner_zodiac.strip(), persona
+            )
+            stored = preview.model_dump(mode="json", exclude={"is_chat_screenshot"})
+            for key, opener in (
+                ("reply_gentle", preview.reply_gentle_opener),
+                ("reply_playful", preview.reply_playful_opener),
+                ("reply_direct", preview.reply_direct_opener),
+            ):
+                stored[key] = {"message": (opener or "").strip()[:8]}
+            stored["compatibility_insight"] = "pending" if (user_zodiac.strip() or partner_zodiac.strip()) else None
+            stored["_stage"] = "preview"
+            stored["_inputs"] = {
+                "relationship": relationship.strip(),
+                "question": question.strip(),
+                "user_zodiac": user_zodiac.strip(),
+                "partner_zodiac": partner_zodiac.strip(),
+                "history": history,
+            }
+        stored["_advisor_persona"] = persona
     except Exception:
         if usage is not None:
             db.delete(usage)
@@ -287,7 +459,7 @@ def analyze(
             order_no=f"GT{now.astimezone(TAIPEI):%Y%m%d}-{random_code(6)}",
             access_token_hash=sha256_hex(token),
             status="PENDING",
-            analysis=analysis.model_dump(mode="json", exclude={"is_chat_screenshot"}),
+            analysis=stored,
             line_user_id=line_user_id,
             created_at=now,
         )
@@ -317,6 +489,8 @@ def analyze(
             db.rollback()
     else:
         raise HTTPException(503, "系統忙碌中，請再試一次")
+    if active_pass is None:
+        _save_pending_images(order.order_no, ai.shrink_images(pictures))
     return {"access_token": token, "order": order_view(db, order)}
 
 
@@ -569,27 +743,74 @@ def newebpay_return(
 # --- 語音錦囊 -------------------------------------------------------------
 
 
+def _synthesize_persona(script: str, gender: str, voice: str, rate: str, pitch: str) -> bytes:
+    """以選定角色聲線錄製；男聲服務偶發拒收時自動改用預設聲線，確保已付款用戶拿得到語音。"""
+    last: Exception | None = None
+    for _ in range(2):
+        try:
+            try:
+                inspect.signature(ai.synthesize_speech).bind(script, voice=voice, rate=rate, pitch=pitch)
+            except ValueError:
+                return ai.synthesize_speech(script)  # 舊版或不支援聲線參數的合成函式
+            except TypeError:
+                return ai.synthesize_speech(script)  # 測試替身只接受腳本參數
+            return ai.synthesize_speech(script, voice=voice, rate=rate, pitch=pitch)
+        except HTTPException as exc:
+            last = exc
+    if gender == "male":
+        log.warning("男聲語音生成失敗，改用預設聲線")
+        return ai.synthesize_speech(script)
+    assert last is not None
+    raise last
+
+
 @app.post("/api/v1/orders/{order_no}/tts")
-def create_tts(order: Order = Depends(current_order)):
+def create_tts(
+    voice_gender: str = "",
+    order: Order = Depends(current_order),
+    db: Session = Depends(get_db),
+):
     if order.status != "PAID":
         raise HTTPException(402, "完成付款後即可收聽語音錦囊")
-    path = AUDIO_DIR / f"{order.order_no}.mp3"
+    if order.analysis.get("_stage") == "preview" or "voice_script" not in order.analysis:
+        ensure_full_report(db, order)
+    gender = voice_gender.strip().lower()
+    if gender not in ("male", "female"):
+        gender = order.analysis.get("_advisor_persona") or "male"
+    voice, rate, pitch = ai.VOICE_PROFILES[gender]
+    path = AUDIO_DIR / f"{order.order_no}-{gender}.mp3"
     if not path.is_file():
         # 逐一生成並在鎖內重查，確保同一訂單不重複計費
         with _tts_lock:
             if not path.is_file():
                 temporary = path.with_suffix(".part")
-                temporary.write_bytes(ai.synthesize_speech(order.analysis["voice_script"]))
+                try:
+                    temporary.write_bytes(_synthesize_persona(order.analysis["voice_script"], gender, voice, rate, pitch))
+                except Exception:
+                    temporary.unlink(missing_ok=True)
+                    raise
                 temporary.replace(path)
-    return {"audio_url": signed_audio_url(order.order_no)}
+    return {"audio_url": signed_audio_url(order.order_no, gender)}
 
 
 @app.get("/api/v1/orders/{order_no}/audio")
-def get_audio(order_no: str, expires: int, signature: str, download: bool = False):
+def get_audio(order_no: str, expires: int, signature: str, download: bool = False, voice: str = ""):
     # <audio> 無法帶標頭，改用短效簽章網址；簽章只會發給已付款訂單
-    if not verify_signed(f"audio:{order_no}:{expires}", expires, signature):
+    if voice in ("male", "female"):
+        valid = verify_signed(f"audio:{order_no}:{expires}:{voice}", expires, signature)
+    else:
+        valid = verify_signed(f"audio:{order_no}:{expires}", expires, signature)
+    if not valid:
         raise HTTPException(403, "連結已失效，請重新整理頁面")
-    path = AUDIO_DIR / f"{order_no}.mp3"
+    path = AUDIO_DIR / (f"{order_no}-{voice}.mp3" if voice in ("male", "female") else f"{order_no}.mp3")
+    if not path.is_file():
+        path = AUDIO_DIR / f"{order_no}.mp3"
+    if not path.is_file():
+        for gender in ("male", "female"):
+            candidate = AUDIO_DIR / f"{order_no}-{gender}.mp3"
+            if candidate.is_file():
+                path = candidate
+                break
     if not path.is_file():
         raise HTTPException(404, "找不到語音檔")
     return FileResponse(

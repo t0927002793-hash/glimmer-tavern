@@ -4,12 +4,16 @@ import Image from "next/image";
 import Link from "next/link";
 import { useEffect, useState, type FormEvent, type RefObject } from "react";
 import { api, errorText, type Order } from "@/lib/api";
+import { compressImage } from "@/lib/compress-image";
+import { readPersona } from "@/lib/persona";
+import { DualVoiceButtons } from "@/components/dual-voice-buttons";
+import { PersonaPicker } from "@/components/persona-picker";
 
 const MAX_FILES = 3;
 const MAX_BYTES = 5 * 1024 * 1024;
 export const IMAGE_ACCEPT = "image/png,image/jpeg,image/webp";
 const relationships = ["曖昧中", "交往中", "分開後", "朋友", "同事", "家人"];
-const progress = ["正在讀取對話內容", "正在比對語氣與停頓", "正在整理潛台詞", "正在準備回訊建議", "快好了，再給我們一點時間"];
+const progress = ["正在讀取對話截圖...", "正在拆解對方潛台詞與權力高低位...", "正在擬定 3 組避雷回訊..."];
 
 type Picture = { file: File; url: string };
 type Props = {
@@ -31,7 +35,7 @@ export function UploadForm({ lineToken, onAnalyzed }: Props) {
 
   useEffect(() => {
     if (!busy) return;
-    const timer = setInterval(() => setStep((value) => Math.min(value + 1, progress.length - 1)), 6000);
+    const timer = setInterval(() => setStep((value) => (value + 1) % progress.length), 1500);
     return () => clearInterval(timer);
   }, [busy]);
 
@@ -55,17 +59,19 @@ export function UploadForm({ lineToken, onAnalyzed }: Props) {
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!pictures.length) return setError("請先上傳至少一張聊天截圖");
+    setError("");
+    setStep(0);
+    setBusy(true);
+    const compressed = await Promise.all(pictures.map(({ file }) => compressImage(file)));
     const form = new FormData();
-    pictures.forEach(({ file }) => form.append("images", file));
+    compressed.forEach((file) => form.append("images", file, file.name));
+    form.set("advisor_persona", readPersona());
     form.set("relationship", relationship);
     form.set("question", question);
     if (userZodiac.trim()) form.set("user_zodiac", userZodiac.trim());
     if (partnerZodiac.trim()) form.set("partner_zodiac", partnerZodiac.trim());
     form.set("pass_code", passCode);
     form.set("line_id_token", lineToken.current);
-    setError("");
-    setStep(0);
-    setBusy(true);
     try {
       const result = await api<{ access_token: string; order: Order }>("/analyze", { method: "POST", body: form });
       pictures.forEach(({ url }) => URL.revokeObjectURL(url));
@@ -79,15 +85,26 @@ export function UploadForm({ lineToken, onAnalyzed }: Props) {
   if (busy) {
     return (
       <div className="glass rounded-3xl px-6 py-24 text-center" role="status">
-        <div className="ember mx-auto size-20 rounded-full bg-amber/50 blur-xl" />
-        <p className="mt-8 font-display text-2xl">{progress[step]}</p>
-        <p className="mt-2 text-mist">通常需要半分鐘左右，請先不要關閉頁面</p>
+        <div className="ember mx-auto size-20 animate-pulse rounded-full bg-amber/50 blur-xl" />
+        <p key={step} className="mt-8 animate-pulse font-display text-2xl transition-opacity" aria-live="polite">
+          {progress[step]}
+        </p>
+        <div className="mx-auto mt-6 flex w-48 gap-2" aria-hidden="true">
+          {progress.map((label, index) => (
+            <span
+              key={label}
+              className={"h-1.5 flex-1 rounded-full transition-colors " + (index <= step ? "bg-amber" : "bg-white/10")}
+            />
+          ))}
+        </div>
+        <p className="mt-4 text-mist">調酒師正在看你的對話，請先不要關閉頁面</p>
       </div>
     );
   }
 
   return (
     <form onSubmit={submit} className="space-y-8">
+      <PersonaPicker />
       <div>
         <h1 className="font-display text-3xl font-semibold sm:text-4xl">把那段對話，放上吧檯</h1>
         <p className="mt-3 text-mist">先免費看初步診斷，再決定要不要解鎖完整報告。</p>
@@ -147,6 +164,9 @@ export function UploadForm({ lineToken, onAnalyzed }: Props) {
               ))}
             </ul>
           )}
+          <div className="mt-4">
+            <DualVoiceButtons compact />
+          </div>
         </div>
 
         <fieldset>
@@ -232,8 +252,8 @@ export function UploadForm({ lineToken, onAnalyzed }: Props) {
         </p>
       )}
       <div>
-        <button type="submit" className="btn-primary w-full text-lg">
-          {passCode.trim() ? "使用通行證分析" : "免費看初步診斷"}
+        <button type="submit" disabled={busy} className="btn-primary w-full text-lg">
+          {busy ? progress[step] : passCode.trim() ? "使用通行證分析" : "免費看初步診斷"}
         </button>
         <p className="mt-4 text-sm text-mist">
           送出即表示您有權使用這些截圖，並同意由第三方服務處理以產生分析。建議先遮蔽姓名與電話。詳見

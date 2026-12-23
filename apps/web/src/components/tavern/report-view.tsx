@@ -2,7 +2,9 @@
 
 import { useState } from "react";
 import { api, errorText, type Order, type Report } from "@/lib/api";
-import { DemoVoiceButton } from "../demo-voice-button";
+import { DualVoiceButtons } from "../dual-voice-buttons";
+import { PersonaPicker } from "../persona-picker";
+import { readPersona } from "@/lib/persona";
 import { CopyButton } from "./copy-button";
 
 export function PreviewCard({ preview }: { preview: Order["preview"] }) {
@@ -172,8 +174,11 @@ export function LockedPreview({
         </div>
 
         <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber/25 bg-amber/[0.06] px-4 py-3">
-          <p className="text-sm text-cream/90">想先感受深夜調酒師的真實台灣女聲語氣？</p>
-          <DemoVoiceButton compact />
+          <p className="text-sm text-cream/90">想先感受調酒師的聲音？男聲範例試聽／女聲範例試聽：</p>
+          <DualVoiceButtons compact />
+        </div>
+        <div className="mt-4">
+          <PersonaPicker compact title="解鎖後專屬語音由誰錄製：男調酒師聲線／女調酒師聲線" />
         </div>
 
         {sections.length > 0 && (
@@ -208,7 +213,11 @@ function VoicePlayer({ orderNo, token }: { orderNo: string; token: string }) {
     setBusy(true);
     setError("");
     try {
-      setUrl((await api<{ audio_url: string }>(`/orders/${orderNo}/tts`, { method: "POST" }, token)).audio_url);
+      const gender = readPersona();
+      setUrl(
+        (await api<{ audio_url: string }>(`/orders/${orderNo}/tts?voice_gender=${gender}`, { method: "POST" }, token))
+          .audio_url,
+      );
     } catch (reason) {
       setError(errorText(reason));
     } finally {
@@ -337,6 +346,9 @@ export function ReportView({ order, report, token }: { order: Order; report: Rep
           45 秒語音錦囊
         </h2>
         <p className="mt-2 text-mist">戴上耳機，聽深夜調酒師對你說幾句話。</p>
+        <div className="mt-4">
+          <PersonaPicker compact title="專屬語音錄製聲線：磁性男聲／微醺女聲" />
+        </div>
         <VoicePlayer orderNo={order.order_no} token={token} />
         <details className="mt-6">
           <summary className="text-whisky">看文字版</summary>
