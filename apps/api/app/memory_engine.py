@@ -208,8 +208,8 @@ def _heuristic_extract(text: str, role: str) -> dict:
     nickname = ""
     m_nick = re.search(r"(?:叫我|喊我|我是|可以叫我)[「『\s]*([\u4e00-\u9fffA-Za-z0-9]{1,8})", text)
     if m_nick:
-        cand = m_nick.group(1)
-        if cand not in ("一個", "真的", "覺得", "有點", "很累", "現在", "剛才", "其實"):
+        cand = re.sub(r"(?:就好|就行|就可以|可以|吧|喔|哦|啦|呀)$", "", m_nick.group(1)).strip()
+        if cand and cand not in ("一個", "真的", "覺得", "有點", "很累", "現在", "剛才", "其實"):
             nickname = cand
 
     habits: list[str] = []
