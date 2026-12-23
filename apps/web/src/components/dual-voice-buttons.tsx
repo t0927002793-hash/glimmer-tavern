@@ -5,13 +5,13 @@ import { useEffect, useRef, useState } from "react";
 type Voice = "male" | "female";
 
 const SOURCES: Record<Voice, string> = {
-  male: "/audio/demo-voice-male.mp3?v=6",
-  female: "/audio/demo-voice-female.mp3?v=6",
+  male: "/audio/demo-voice-male.mp3?v=8",
+  female: "/audio/demo-voice-female.mp3?v=8",
 };
 
 const LABELS: Record<Voice, string> = {
-  male: "🎧 試聽磁性男調酒師 (23秒)",
-  female: "🎧 試聽微醺女調酒師 (19秒)",
+  male: "🎧 試聽磁性男調酒師 (18秒)",
+  female: "🎧 試聽微醺女調酒師 (17秒)",
 };
 
 // 全站同一時間只允許一段試聽播放，切換聲道時自動停掉上一段

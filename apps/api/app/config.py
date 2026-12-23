@@ -44,10 +44,11 @@ class Settings(BaseSettings):
     openai_vision_model: str = "gemini-3.1-flash-lite"
     openai_fallback_models: str = "gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-flash-latest"
     openai_timeout_seconds: float = 18.0
-    tts_provider: str = "edge"
+    tts_provider: str = "elevenlabs"
     elevenlabs_api_key: str = ""
-    voice_id_male: str = "E8c1bekb52tdh7tvpKVK"
-    voice_id_female: str = "iCrb0E1mQG2baVhfLIGF"
+    voice_id_male: str = "6nHtrY0bdH4FDasnUelr"
+    voice_id_female: str = "A7jQkPlhuBmICJdzXxve"
+    voice_id_crush: str = "lkoPgQe7d4IX1fJLnFON"
     elevenlabs_model_id: str = "eleven_v3"
     elevenlabs_timeout_seconds: float = 45.0
     edge_tts_voice: str = "zh-TW-HsiaoChenNeural"

@@ -1290,7 +1290,10 @@ def lounge_chat_endpoint(
         role_gender = role_spec.get("gender", "female")
         short_script = reply.replace("【吧檯教練小提示】", "，").strip()[:95]
         visitor_key = quota_key[0] if quota_key is not None else ip
-        cache_voice = ai._resolve_elevenlabs_voice_id(voice=voice, gender=role_gender)
+        try:
+            cache_voice = ai._resolve_elevenlabs_voice_id(voice=voice, gender=role_gender, role=body.role)
+        except TypeError:
+            cache_voice = ai._resolve_elevenlabs_voice_id(voice=voice, gender=role_gender)
         _, cache_file = elevenlabs_quota.lounge_cache_path(cache_voice, settings.elevenlabs_model_id, short_script)
         try:
             if cache_file.is_file() and cache_file.stat().st_size > 0:
@@ -1309,8 +1312,10 @@ def lounge_chat_endpoint(
                 else:
                     with _tts_lock:
                         try:
-                            inspect.signature(ai.synthesize_speech).bind(short_script, voice=voice, gender=role_gender)
-                            audio_bytes = ai.synthesize_speech(short_script, voice=voice, gender=role_gender)
+                            try:
+                                audio_bytes = ai.synthesize_speech(short_script, voice=voice, gender=role_gender, role=body.role)
+                            except TypeError:
+                                audio_bytes = ai.synthesize_speech(short_script, voice=voice, gender=role_gender)
                         except (ValueError, TypeError):
                             audio_bytes = ai.synthesize_speech(short_script, voice=voice)
                         tmp_cache = cache_file.with_suffix(".part")

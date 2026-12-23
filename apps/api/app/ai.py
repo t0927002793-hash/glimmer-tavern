@@ -428,7 +428,9 @@ def _strip_audio_tags(script: str) -> str:
     return re.sub(r"\s*\[[^\]]+\]\s*", " ", script).strip()
 
 
-def _resolve_elevenlabs_voice_id(voice: str | None = None, gender: str | None = None) -> str:
+def _resolve_elevenlabs_voice_id(voice: str | None = None, gender: str | None = None, role: str | None = None) -> str:
+    if role == "crush_sim":
+        return settings.voice_id_crush or settings.voice_id_female
     if gender == "female":
         return settings.voice_id_female
     if gender == "male":
@@ -502,14 +504,16 @@ def synthesize_speech(
     rate: str | None = None,
     pitch: str | None = None,
     gender: str | None = None,
+    role: str | None = None,
 ) -> bytes:
     if settings.demo_mode:
         # 示範用靜音 MP3（32kbps 單聲道，每格 104 bytes）
         return (b"\xff\xfb\x10\xc0" + bytes(100)) * 320
+    # 封盤鎖定：全站動態語音一律走 ElevenLabs eleven_v3（stability 0.5），不再降級 edge-tts
+    if settings.elevenlabs_api_key.strip() or settings.tts_provider.lower().strip() == "elevenlabs":
+        voice_id = _resolve_elevenlabs_voice_id(voice=voice, gender=gender, role=role)
+        return _elevenlabs_tts_bytes(script, voice_id=voice_id, model_id="eleven_v3")
     provider = settings.tts_provider.lower().strip()
-    if provider == "elevenlabs":
-        voice_id = _resolve_elevenlabs_voice_id(voice=voice, gender=gender)
-        return _elevenlabs_tts_bytes(script, voice_id=voice_id, model_id=settings.elevenlabs_model_id)
     if provider == "edge":
         last_exc: Exception | None = None
         for attempt in range(2):

@@ -36,9 +36,6 @@ function MenuPlanCard(props: PlanProps) {
           </span>
         )}
       </div>
-      {props.officialItemName && (
-        <p className="mt-1 text-xs text-mist/80">官方商品名稱：{props.officialItemName}</p>
-      )}
       <p className="mt-2 text-mist">{props.summary}</p>
       <p className="mt-6 flex items-baseline gap-2">
         <span className="font-display text-4xl font-semibold text-amber">NT${props.price}</span>
@@ -100,7 +97,6 @@ export default function MenuPage() {
 
         <MenuPlanCard
           name="微光特調・單晚專屬語音陪伴"
-          officialItemName="微光情感對話策略分析報告（單次）"
           price={199}
           unit="單次"
           summary="為今晚這段睡不著的時刻，點一杯專屬貼耳聲音陪伴。"
