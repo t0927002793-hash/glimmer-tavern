@@ -49,3 +49,6 @@ static/qr/*
 .DS_Store
 Thumbs.db
 *.log
+
+# Local voice audition pack (kept on desktop, not pushed)
+_voice_audition/

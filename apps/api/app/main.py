@@ -22,7 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
-from . import ai, newebpay, qr_image, twqr
+from . import ai, elevenlabs_quota, newebpay, qr_image, twqr
 from .config import AUDIO_DIR, DATA_DIR, RECEIPT_DIR, settings
 from .db import (
     REVENUE_OWNER,
@@ -876,6 +876,7 @@ def admin_overview(db: Session = Depends(get_db)):
         "ephemeral_storage": is_sqlite and settings.on_render,
         "revenue": db.scalar(select(WalletAccount.balance).where(WalletAccount.owner_ref == REVENUE_OWNER)),
         "paid_orders": paid_orders,
+        "elevenlabs_quota": elevenlabs_quota.get_elevenlabs_quota(),
         "duplicates": [
             {"order_no": item.order_no, "amount": item.amount, "reference": item.idempotency_key}
             for item in duplicates
@@ -895,6 +896,11 @@ def admin_overview(db: Session = Depends(get_db)):
             for item in receipts
         ],
     }
+
+
+@app.get("/api/v1/admin/elevenlabs-quota", dependencies=[Depends(require_admin)])
+def admin_elevenlabs_quota(refresh: bool = False):
+    return elevenlabs_quota.get_elevenlabs_quota(force_refresh=refresh)
 
 
 @app.delete("/api/v1/admin/twqr/qr-image", dependencies=[Depends(require_admin)])
@@ -1206,7 +1212,7 @@ def lounge_chat_endpoint(body: LoungeChatRequest, request: Request, db: Session 
             refund_ip_daily_quota(db, *quota_key)
         raise
 
-    # 免費試聊第 3 句自動附贈一段 edge-tts 短語音體驗聲音溫度
+    # 免費試聊第 3 句短語音：優先命中 SHA-256 磁碟快取（0 扣點），低點數或達日限自動切換預錄百搭彩蛋
     audio_url: str | None = None
     if not unlocked_by_pass and msg_index == 3:
         clip_id = secrets.token_hex(12)
@@ -1214,20 +1220,41 @@ def lounge_chat_endpoint(body: LoungeChatRequest, request: Request, db: Session 
         voice = role_spec["voice"]
         role_gender = role_spec.get("gender", "female")
         short_script = reply.replace("【吧檯教練小提示】", "，").strip()[:95]
+        visitor_key = quota_key[0] if quota_key is not None else ip
+        cache_voice = ai._resolve_elevenlabs_voice_id(voice=voice, gender=role_gender)
+        _, cache_file = elevenlabs_quota.lounge_cache_path(cache_voice, settings.elevenlabs_model_id, short_script)
         try:
-            with _tts_lock:
-                try:
-                    inspect.signature(ai.synthesize_speech).bind(short_script, voice=voice, gender=role_gender)
-                    audio_bytes = ai.synthesize_speech(short_script, voice=voice, gender=role_gender)
-                except (ValueError, TypeError):
-                    audio_bytes = ai.synthesize_speech(short_script, voice=voice)
+            if cache_file.is_file() and cache_file.stat().st_size > 0:
                 path = AUDIO_DIR / f"lounge-{clip_id}.mp3"
                 tmp = path.with_suffix(".part")
-                tmp.write_bytes(audio_bytes)
+                tmp.write_bytes(cache_file.read_bytes())
                 tmp.replace(path)
-            audio_url = signed_lounge_audio_url(clip_id)
+                audio_url = signed_lounge_audio_url(clip_id)
+            else:
+                throttled, throttle_reason = elevenlabs_quota.should_throttle_lounge_tts(visitor_key=visitor_key)
+                if throttled:
+                    log.info("微醺包廂第 3 句切換預錄百搭彩蛋（reason=%s, role=%s）", throttle_reason, body.role)
+                    audio_url = elevenlabs_quota.pick_lounge_preset(body.role, seed_text=f"{visitor_key}:{short_script}")
+                else:
+                    with _tts_lock:
+                        try:
+                            inspect.signature(ai.synthesize_speech).bind(short_script, voice=voice, gender=role_gender)
+                            audio_bytes = ai.synthesize_speech(short_script, voice=voice, gender=role_gender)
+                        except (ValueError, TypeError):
+                            audio_bytes = ai.synthesize_speech(short_script, voice=voice)
+                        tmp_cache = cache_file.with_suffix(".part")
+                        tmp_cache.write_bytes(audio_bytes)
+                        tmp_cache.replace(cache_file)
+                        path = AUDIO_DIR / f"lounge-{clip_id}.mp3"
+                        tmp = path.with_suffix(".part")
+                        tmp.write_bytes(audio_bytes)
+                        tmp.replace(path)
+                    elevenlabs_quota.increment_daily_free_lounge_tts_count()
+                    elevenlabs_quota.mark_lounge_voice_triggered(visitor_key)
+                    audio_url = signed_lounge_audio_url(clip_id)
         except Exception:
-            log.warning("微醺包廂第 3 句短語音生成略過，仍回傳文字回覆", exc_info=True)
+            log.warning("微醺包廂第 3 句短語音生成略過，切換預錄彩蛋", exc_info=True)
+            audio_url = elevenlabs_quota.pick_lounge_preset(body.role, seed_text=f"{visitor_key}:{short_script}")
 
     return {
         "reply": reply,

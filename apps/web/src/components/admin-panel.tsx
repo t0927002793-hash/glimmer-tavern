@@ -28,11 +28,31 @@ type Receipt = {
 
 type QrImage = { source: "database" | "environment" | "file"; url: string };
 
+type ElevenLabsQuota = {
+  available: boolean;
+  error: string | null;
+  tier: string | null;
+  character_count: number | null;
+  character_limit: number | null;
+  remaining_characters: number | null;
+  usage_percent: number | null;
+  estimated_paid_orders: number | null;
+  next_reset_unix: number | null;
+  next_reset_iso: string | null;
+  alert_level: "green" | "yellow" | "red" | "unknown";
+  alert_message: string;
+  daily_free_lounge_tts_count: number;
+  daily_free_lounge_tts_limit: number;
+  lounge_throttle_remaining_threshold: number;
+  lounge_throttle_active: boolean;
+};
+
 type Overview = {
   twqr_image: QrImage | null;
   ephemeral_storage: boolean;
   revenue: number;
   paid_orders: number;
+  elevenlabs_quota?: ElevenLabsQuota;
   duplicates: { order_no: string; amount: number; reference: string }[];
   receipts: Receipt[];
 };
@@ -173,11 +193,135 @@ type WaitlistItem = {
 };
 type WaitlistData = { total: number; limit: number; items: WaitlistItem[] };
 
+
+function ElevenLabsQuotaBanner({
+  quota,
+  onRefresh,
+  refreshing,
+}: {
+  quota?: ElevenLabsQuota;
+  onRefresh: () => void;
+  refreshing: boolean;
+}) {
+  if (!quota) return null;
+  const levelStyles: Record<ElevenLabsQuota["alert_level"], { border: string; badge: string; dot: string; label: string; bar: string }> = {
+    green: {
+      border: "border-emerald-400/35 bg-emerald-500/10",
+      badge: "border-emerald-400/40 bg-emerald-500/20 text-emerald-200",
+      dot: "bg-emerald-400",
+      label: "綠燈充裕",
+      bar: "bg-emerald-400",
+    },
+    yellow: {
+      border: "border-amber-400/50 bg-amber-500/15",
+      badge: "border-amber-400/50 bg-amber-500/25 text-amber-100",
+      dot: "bg-amber-400",
+      label: "黃燈警示（< 8,000 點）",
+      bar: "bg-amber-400",
+    },
+    red: {
+      border: "border-red-400/60 bg-red-500/15",
+      badge: "border-red-400/60 bg-red-500/25 text-red-100",
+      dot: "bg-red-400",
+      label: "紅燈告急（建議升級 $11 Creator）",
+      bar: "bg-red-400",
+    },
+    unknown: {
+      border: "border-whisky/30 bg-black/25",
+      badge: "border-whisky/30 bg-white/10 text-mist",
+      dot: "bg-mist",
+      label: "暫無數據",
+      bar: "bg-mist",
+    },
+  };
+  const st = levelStyles[quota.alert_level] ?? levelStyles.unknown;
+  const pct = quota.usage_percent ?? 0;
+  const resetText = quota.next_reset_iso
+    ? new Date(quota.next_reset_iso).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })
+    : "—";
+
+  return (
+    <section className={`mt-6 rounded-3xl border p-6 ${st.border}`}>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h2 className="font-display text-xl font-semibold text-cream">ElevenLabs 語音點數守門員</h2>
+          <span className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-0.5 text-xs font-medium ${st.badge}`}>
+            <span className={`h-2 w-2 rounded-full ${st.dot}`} />
+            {st.label}
+          </span>
+          <span
+            className={`inline-flex items-center rounded-full border px-3 py-0.5 text-xs font-medium ${
+              quota.lounge_throttle_active
+                ? "border-amber-400/50 bg-amber-500/20 text-amber-100"
+                : "border-whisky/30 bg-black/30 text-mist"
+            }`}
+          >
+            {quota.lounge_throttle_active ? "包廂節流閥：已啟用（0 扣點預錄彩蛋）" : "包廂節流閥：待機（即時生成＋快取）"}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={onRefresh}
+          disabled={refreshing}
+          className="btn-ghost text-xs disabled:opacity-50"
+        >
+          {refreshing ? "同步中…" : "即時同步點數"}
+        </button>
+      </div>
+
+      <p className="mt-2 text-sm text-cream/90">{quota.alert_message}</p>
+
+      {quota.available ? (
+        <>
+          <div className="mt-4 h-2.5 w-full overflow-hidden rounded-full bg-black/40">
+            <div className={`h-full rounded-full transition-all ${st.bar}`} style={{ width: `${Math.min(100, Math.max(2, pct))}%` }} />
+          </div>
+          <dl className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-5">
+            <div>
+              <dt className="text-xs text-mist">剩餘點數</dt>
+              <dd className="font-display text-xl text-amber">
+                {(quota.remaining_characters ?? 0).toLocaleString()}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs text-mist">已用 / 總額度</dt>
+              <dd className="text-sm font-medium text-cream">
+                {(quota.character_count ?? 0).toLocaleString()} / {(quota.character_limit ?? 0).toLocaleString()}（{pct}%）
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs text-mist">預估可支撐付費單數</dt>
+              <dd className="font-display text-xl text-cream">
+                約 {(quota.estimated_paid_orders ?? 0).toLocaleString()} 單
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs text-mist">今日包廂動態語音</dt>
+              <dd className="text-sm font-medium text-cream">
+                {quota.daily_free_lounge_tts_count} / {quota.daily_free_lounge_tts_limit} 次
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs text-mist">下次重置（台北時間）</dt>
+              <dd className="text-xs font-medium text-cream">{resetText}</dd>
+            </div>
+          </dl>
+        </>
+      ) : (
+        <p className="mt-3 text-xs text-mist">
+          {quota.error ?? "無法取得即時用量"}｜今日包廂動態語音：{quota.daily_free_lounge_tts_count} / {quota.daily_free_lounge_tts_limit} 次
+        </p>
+      )}
+    </section>
+  );
+}
+
 export function AdminPanel() {
   const [data, setData] = useState<Overview | null>(null);
   const [waitlist, setWaitlist] = useState<WaitlistData | null>(null);
   const [view, setView] = useState<"loading" | "login" | "ready">("loading");
   const [message, setMessage] = useState("");
+  const [refreshingQuota, setRefreshingQuota] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -221,6 +365,18 @@ export function AdminPanel() {
     await refresh();
   }
 
+  async function refreshQuotaNow() {
+    setRefreshingQuota(true);
+    try {
+      const q = await api<ElevenLabsQuota>("/admin/elevenlabs-quota?refresh=true");
+      setData((prev) => (prev ? { ...prev, elevenlabs_quota: q } : prev));
+    } catch (error) {
+      setMessage(errorText(error));
+    } finally {
+      setRefreshingQuota(false);
+    }
+  }
+
   async function logout() {
     await api("/admin/logout", { method: "POST" }).catch(() => undefined);
     setData(null);
@@ -247,6 +403,11 @@ export function AdminPanel() {
           </button>
         </div>
       </div>
+      <ElevenLabsQuotaBanner
+        quota={data.elevenlabs_quota}
+        onRefresh={() => void refreshQuotaNow()}
+        refreshing={refreshingQuota}
+      />
       {data.ephemeral_storage && (
         <p role="alert" className="mt-6 rounded-2xl border border-red-400/40 bg-red-500/10 p-5 text-red-100">
           目前使用暫存資料庫，主機重啟後訂單、通行證與收款碼都會消失。正式收款前，請先將 DATABASE_URL 換成

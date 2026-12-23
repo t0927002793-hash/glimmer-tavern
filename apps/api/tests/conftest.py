@@ -20,7 +20,7 @@ import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from PIL import Image  # noqa: E402
 
-from app import ai, main, security  # noqa: E402
+from app import ai, elevenlabs_quota, main, security  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.db import SessionLocal, engine  # noqa: E402
 from app.ledger import TAIPEI  # noqa: E402
@@ -74,6 +74,8 @@ def configured(monkeypatch):
         monkeypatch.setattr(settings, name, value)
     monkeypatch.setattr(ai, "analyze_chat", lambda *args: ai.DEMO_ANALYSIS)
     security.limiter.clear()
+    elevenlabs_quota.reset_state()
+    shutil.rmtree(Path(os.environ['GLIMMER_ROOT']) / 'data' / 'audio', ignore_errors=True)
     with SessionLocal() as _db:
         from app.db import IpDailyUsage
         _db.query(IpDailyUsage).delete()
