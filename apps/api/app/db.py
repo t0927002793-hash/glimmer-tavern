@@ -181,6 +181,20 @@ class IpDailyUsage(Base):
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
 
 
+
+class EarlyBirdWaitlist(Base):
+    """藍新金流開通前之早鳥 NT$99 半價候補名單（同 IP 限填 3 次）。"""
+
+    __tablename__ = "early_bird_waitlist"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    contact: Mapped[str] = mapped_column(String(160))
+    order_no: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    plan_code: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    ip_hash: Mapped[str] = mapped_column(String(64), index=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
 _url = settings.resolved_database_url
 is_sqlite = _url.startswith("sqlite")
 engine = create_engine(

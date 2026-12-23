@@ -144,7 +144,7 @@ export function TavernApp({ liffId, initialOrder, initialPlan, payment }: Props)
             <ReportView order={order} report={order.report} token={token} />
           ) : (
             <>
-              <LockedPreview sections={order.locked_sections} />
+              <LockedPreview sections={order.locked_sections} replyPreviews={order.preview.reply_previews} />
               <CheckoutPanel
                 key={order.order_no}
                 order={order}

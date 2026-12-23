@@ -41,7 +41,9 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     gemini_api_key: str = ""
     openai_base_url: str = ""
-    openai_vision_model: str = "gemini-2.5-flash"
+    openai_vision_model: str = "gemini-flash-lite-latest"
+    openai_fallback_models: str = "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-latest"
+    openai_timeout_seconds: float = 18.0
     tts_provider: str = "edge"
     edge_tts_voice: str = "zh-TW-HsiaoChenNeural"
     openai_tts_model: str = "tts-1"
@@ -96,7 +98,21 @@ class Settings(BaseSettings):
 
     @property
     def effective_api_key(self) -> str:
-        return self.openai_api_key or self.gemini_api_key
+        return (self.openai_api_key or self.gemini_api_key).strip()
+
+    @property
+    def effective_base_url(self) -> str:
+        return self.openai_base_url.strip()
+
+    @property
+    def model_chain(self) -> list[str]:
+        raw = [self.openai_vision_model, *self.openai_fallback_models.split(",")]
+        seen: list[str] = []
+        for item in raw:
+            name = item.strip()
+            if name and name not in seen:
+                seen.append(name)
+        return seen or ["gemini-flash-lite-latest"]
 
     @property
     def effective_free_trial_daily_limit(self) -> int:

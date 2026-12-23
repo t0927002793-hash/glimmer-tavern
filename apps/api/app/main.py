@@ -14,7 +14,7 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -34,6 +34,7 @@ from .db import (
     init_db,
     is_sqlite,
     utcnow,
+    EarlyBirdWaitlist,
 )
 from .ledger import (
     PLANS,
@@ -148,23 +149,58 @@ def health(db: Session = Depends(get_db)):
 # --- 對話分析 -------------------------------------------------------------
 
 
+REPLY_STYLES: tuple[tuple[str, str], ...] = (
+    ("溫柔推進", "reply_gentle"),
+    ("欲擒故縱", "reply_playful"),
+    ("幽默台階", "reply_direct"),
+)
+
+_LOCKED_MASK_PLACEHOLDERS: tuple[str, ...] = (
+    "這段關鍵收尾與節奏轉折已鎖定，解鎖完整報告後立即顯示可直接複製的高情商原文",
+    "這段留白反問與拉回主導權的關鍵句已鎖定，解鎖後可查看完整內容與最佳傳送時機",
+    "這段化解尷尬又保留退路的幽默台階已鎖定，解鎖後立即取得完整回訊與背後解析",
+)
+
+
+def _build_reply_previews(data: dict) -> list[dict[str, str]]:
+    """未付款時只回傳每組回訊前 6–8 字與無關佔位字串，絕不下發真實後半句。"""
+    previews: list[dict[str, str]] = []
+    for idx, (style, key) in enumerate(REPLY_STYLES):
+        raw_msg = ((data.get(key) or {}).get("message") or "").strip()
+        cut = min(7, max(6, len(raw_msg) // 3)) if len(raw_msg) > 8 else max(1, len(raw_msg) // 2)
+        prefix = raw_msg[:cut] if raw_msg else "先別急著"
+        previews.append(
+            {
+                "style": style,
+                "prefix": prefix,
+                "masked_tail": _LOCKED_MASK_PLACEHOLDERS[idx % len(_LOCKED_MASK_PLACEHOLDERS)],
+            }
+        )
+    return previews
+
+
 def order_view(db: Session, order: Order) -> dict:
-    """唯一的訂單輸出點。未付款時完全不組裝付費欄位。"""
+    """唯一的訂單輸出點。未付款時完全不組裝付費欄位，回訊預覽僅下發開頭 6–8 字與佔位遮罩。"""
     data = order.analysis
+    preview: dict = {
+        "relationship_temperature": data["relationship_temperature"],
+        "emotion_tags": data["emotion_tags"],
+        "diagnosis": data["preview_diagnosis"],
+        "power_dynamic": data.get("power_dynamic") or "",
+        "fatal_minefield": data.get("fatal_minefield") or "",
+        "hidden_clue_count": data.get("hidden_clue_count", 3),
+        "teaser_hook": data.get("teaser_hook") or data["preview_diagnosis"],
+        "has_compatibility_bonus": bool(data.get("compatibility_insight")),
+        "safety_notice": data["safety_notice"],
+    }
+    if order.status != "PAID":
+        preview["reply_previews"] = _build_reply_previews(data)
     view = {
         "order_no": order.order_no,
         "status": order.status,
         "plan_code": order.plan_code,
         "amount": order.amount,
-        "preview": {
-            "relationship_temperature": data["relationship_temperature"],
-            "emotion_tags": data["emotion_tags"],
-            "diagnosis": data["preview_diagnosis"],
-            "hidden_clue_count": data.get("hidden_clue_count", 3),
-            "teaser_hook": data.get("teaser_hook") or data["preview_diagnosis"],
-            "has_compatibility_bonus": bool(data.get("compatibility_insight")),
-            "safety_notice": data["safety_notice"],
-        },
+        "preview": preview,
         "locked_sections": LOCKED_SECTIONS,
     }
     if order.status != "PAID":
@@ -185,14 +221,7 @@ def order_view(db: Session, order: Order) -> dict:
         "true_concerns": data["true_concerns"],
         "signal": data["signal"],
         "signal_reason": data["signal_reason"],
-        "replies": [
-            {"style": style, **data[key]}
-            for style, key in (
-                ("溫柔共鳴", "reply_gentle"),
-                ("微醺推拉", "reply_playful"),
-                ("直接破冰", "reply_direct"),
-            )
-        ],
+        "replies": [{"style": style, **data[key]} for style, key in REPLY_STYLES],
         "voice_script": data["voice_script"],
         "compatibility_insight": data.get("compatibility_insight"),
     }
@@ -1034,3 +1063,98 @@ def support_chat_endpoint(body: SupportChatRequest, request: Request, db: Sessio
         "remaining_today": max(0, limit - used),
         "daily_limit": limit,
     }
+
+
+# --- 試營運早鳥半價候補名單（NT$99 首發解鎖碼，限額 50 名） ----------------
+
+
+class WaitlistBody(BaseModel):
+    contact: str = Field(min_length=3, max_length=160)
+    order_no: str | None = Field(default=None, max_length=32)
+    plan_code: str | None = Field(default=None, max_length=20)
+
+
+WAITLIST_IP_MAX = 3
+WAITLIST_QUOTA = 50
+
+
+@app.post("/api/v1/waitlist")
+def join_waitlist(body: WaitlistBody, request: Request, db: Session = Depends(get_db)):
+    contact = body.contact.strip()
+    if len(contact) < 3:
+        raise HTTPException(400, "請輸入有效的 Email 或 IG／Threads 帳號")
+    ip_hash = sha256_hex(client_ip(request))
+
+    existing = db.scalar(
+        select(EarlyBirdWaitlist).where(func.lower(EarlyBirdWaitlist.contact) == contact.lower())
+    )
+    total = int(db.scalar(select(func.count(EarlyBirdWaitlist.id))) or 0)
+    if existing:
+        return {
+            "ok": True,
+            "already_registered": True,
+            "message": "這個帳號已在早鳥候補名單中，金流開通第一時間會寄送 NT$99 首發半價解鎖碼給您！",
+            "total_count": total,
+            "remaining_spots": max(0, WAITLIST_QUOTA - total),
+        }
+
+    ip_count = int(
+        db.scalar(select(func.count(EarlyBirdWaitlist.id)).where(EarlyBirdWaitlist.ip_hash == ip_hash)) or 0
+    )
+    if ip_count >= WAITLIST_IP_MAX:
+        raise HTTPException(429, "同一裝置最多可登記 3 筆早鳥名額，您的卡位已保留，請靜候開通通知。")
+
+    entry = EarlyBirdWaitlist(
+        contact=contact,
+        order_no=(body.order_no or "").strip()[:32] or None,
+        plan_code=(body.plan_code or "").strip()[:20] or None,
+        ip_hash=ip_hash,
+        created_at=utcnow(),
+    )
+    db.add(entry)
+    db.commit()
+    total += 1
+    return {
+        "ok": True,
+        "already_registered": False,
+        "message": "卡位成功！金流開通第一時間將寄送『NT$99 首發半價解鎖碼』給您。",
+        "total_count": total,
+        "remaining_spots": max(0, WAITLIST_QUOTA - total),
+    }
+
+
+@app.get("/api/v1/admin/waitlist", dependencies=[Depends(require_admin)])
+def admin_waitlist(db: Session = Depends(get_db)):
+    rows = db.scalars(select(EarlyBirdWaitlist).order_by(EarlyBirdWaitlist.id.desc())).all()
+    return {
+        "total": len(rows),
+        "limit": WAITLIST_QUOTA,
+        "items": [
+            {
+                "id": r.id,
+                "contact": r.contact,
+                "order_no": r.order_no,
+                "plan_code": r.plan_code,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.get("/api/v1/admin/waitlist/export.csv", dependencies=[Depends(require_admin)])
+def admin_waitlist_export_csv(db: Session = Depends(get_db)):
+    now = utcnow().astimezone(TAIPEI)
+    rows = db.scalars(select(EarlyBirdWaitlist).order_by(EarlyBirdWaitlist.id.asc())).all()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["編號", "聯絡方式(Email/IG/Threads)", "訂單編號", "方案", "登記時間(台灣時間)"])
+    for r in rows:
+        created_tw = r.created_at.astimezone(TAIPEI).strftime("%Y-%m-%d %H:%M:%S")
+        writer.writerow([r.id, r.contact, r.order_no or "", r.plan_code or "", created_tw])
+    filename = f"glimmer-waitlist-{now:%Y%m%d}.csv"
+    return Response(
+        content=("﻿" + buf.getvalue()).encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

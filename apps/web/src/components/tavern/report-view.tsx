@@ -2,88 +2,192 @@
 
 import { useState } from "react";
 import { api, errorText, type Order, type Report } from "@/lib/api";
+import { DemoVoiceButton } from "../demo-voice-button";
 import { CopyButton } from "./copy-button";
 
 export function PreviewCard({ preview }: { preview: Order["preview"] }) {
-  const {
-    relationship_temperature: temperature,
-    emotion_tags: tags,
-    diagnosis,
-    hidden_clue_count: clueCount = 3,
-    teaser_hook: teaserHook,
-    has_compatibility_bonus: hasCompatBonus,
-    safety_notice: safety,
-  } = preview;
+  const clueCount = preview.hidden_clue_count ?? 3;
   return (
     <section className="glass rounded-3xl p-6 sm:p-8" aria-labelledby="preview-title">
-      <h1 id="preview-title" className="font-display text-2xl font-semibold">
-        潛台詞初探
-      </h1>
-      <div className="mt-6 flex items-baseline justify-between">
-        <span className="text-mist">關係溫度</span>
-        <span className="font-display text-5xl font-semibold text-amber">{temperature}°</span>
+      <div className="flex flex-wrap items-baseline justify-between gap-4">
+        <div>
+          <p className="text-sm text-whisky">免費初探診斷</p>
+          <h2 id="preview-title" className="mt-1 font-display text-3xl font-semibold">
+            關係溫度 {preview.relationship_temperature}°
+          </h2>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {preview.emotion_tags.map((tag) => (
+            <span key={tag} className="rounded-full bg-whisky/15 px-3.5 py-1 text-sm text-whisky">
+              {tag}
+            </span>
+          ))}
+        </div>
       </div>
-      <div
-        className="mt-3 h-2.5 overflow-hidden rounded-full bg-white/10"
-        role="meter"
-        aria-label="關係溫度"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={temperature}
-      >
+
+      <div className="mt-4 h-2 rounded-full bg-white/10">
         <div
-          className="h-full rounded-full bg-gradient-to-r from-[#6b7fa8] via-whisky to-amber"
-          style={{ width: `${temperature}%` }}
+          className="h-full rounded-full bg-gradient-to-r from-whisky to-amber"
+          style={{ width: preview.relationship_temperature + "%" }}
         />
       </div>
-      <ul className="mt-6 flex flex-wrap gap-2" aria-label="核心情緒">
-        {tags.map((tag) => (
-          <li key={tag} className="rounded-full bg-whisky/15 px-4 py-1.5 text-whisky">
-            {tag}
-          </li>
-        ))}
-      </ul>
-      <div className="mt-6 rounded-2xl border border-amber/40 bg-amber/10 p-4 sm:p-5">
-        <p className="font-semibold text-amber">
-          偵測到 {clueCount} 個隱藏情緒訊號／潛在踩雷風險（解鎖查看完整避雷指南與 3 組高情商可直接複製回訊）
-        </p>
-        <p className="mt-2 text-sm leading-relaxed text-cream/90">{teaserHook || diagnosis}</p>
-      </div>
-      {hasCompatBonus && (
-        <p className="mt-4 rounded-2xl border border-whisky/30 bg-whisky/10 px-4 py-3 text-sm text-whisky">
-          已為你生成「雙方性格契合度與最佳傳訊破冰時段建議」加值區塊，解鎖完整報告即可查看。
+
+      <p className="mt-6 text-lg leading-relaxed text-cream">{preview.diagnosis}</p>
+
+      {preview.power_dynamic && (
+        <div className="mt-4 rounded-2xl border border-whisky/30 bg-black/30 p-4">
+          <p className="text-xs font-semibold tracking-wider text-whisky">權力高低位與退縮訊號</p>
+          <p className="mt-1.5 text-sm leading-relaxed text-cream/95">{preview.power_dynamic}</p>
+        </div>
+      )}
+
+      {preview.fatal_minefield ? (
+        <div className="mt-4 rounded-2xl border border-amber/50 bg-amber/10 p-4">
+          <p className="text-sm font-semibold leading-relaxed text-amber">{preview.fatal_minefield}</p>
+        </div>
+      ) : (
+        <div className="mt-5 rounded-2xl border border-amber/35 bg-amber/10 p-4">
+          <p className="text-sm font-semibold text-amber">
+            偵測到 {clueCount} 個隱藏情緒訊號與潛在踩雷風險（解鎖查看避雷回法）
+          </p>
+          {preview.teaser_hook && preview.teaser_hook !== preview.diagnosis && (
+            <p className="mt-1.5 text-sm leading-relaxed text-cream/90">{preview.teaser_hook}</p>
+          )}
+        </div>
+      )}
+
+      {preview.has_compatibility_bonus && (
+        <p className="mt-3 text-sm text-whisky">
+          ★ 已偵測到你填寫的星座／生日，解鎖完整報告將一併附贈「雙方性格契合度與最佳傳訊破冰時段建議」。
         </p>
       )}
-      {safety && (
-        <p className="mt-6 rounded-2xl border border-red-300/40 bg-red-500/10 p-4 text-red-100">{safety}</p>
+      {preview.safety_notice && (
+        <div className="mt-5 rounded-2xl border border-red-400/50 bg-red-500/10 p-4 text-red-100" role="alert">
+          <p className="font-semibold">安全提醒</p>
+          <p className="mt-1 text-sm">{preview.safety_notice}</p>
+        </div>
       )}
     </section>
   );
 }
 
-/** 只顯示佔位橫條：真實內容在付款確認前不會傳到瀏覽器。 */
-export function LockedPreview({ sections }: { sections: string[] }) {
+const DEFAULT_LOCKED_REPLIES = [
+  {
+    style: "溫柔推進",
+    prefix: "聽起來你最近",
+    masked_tail: "這段關鍵收尾與節奏轉折已鎖定，解鎖完整報告後立即顯示可直接複製的高情商原文",
+  },
+  {
+    style: "欲擒故縱",
+    prefix: "好喔那我先幫",
+    masked_tail: "這段留白反問與拉回主導權的關鍵句已鎖定，解鎖後可查看完整內容與最佳傳送時機",
+  },
+  {
+    style: "幽默台階",
+    prefix: "這句話我先幫",
+    masked_tail: "這段化解尷尬又保留退路的幽默台階已鎖定，解鎖後立即取得完整回訊與背後解析",
+  },
+];
+
+const WAVE_BARS = [28, 52, 40, 74, 60, 88, 45, 70, 92, 54, 66, 38, 80, 58, 46, 72, 62, 36, 50, 42];
+
+export function LockedPreview({
+  sections,
+  replyPreviews,
+}: {
+  sections: string[];
+  replyPreviews?: Order["preview"]["reply_previews"];
+}) {
+  const cards = replyPreviews && replyPreviews.length > 0 ? replyPreviews : DEFAULT_LOCKED_REPLIES;
   return (
-    <section className="relative overflow-hidden rounded-3xl border border-whisky/15" aria-labelledby="locked-title">
-      <div className="space-y-7 p-6 blur-[7px] select-none sm:p-8" aria-hidden="true">
-        {["w-11/12", "w-4/5", "w-10/12"].map((width) => (
-          <div key={width} className="space-y-3">
-            <div className="h-5 w-32 rounded bg-amber/50" />
-            <div className="h-3.5 rounded bg-cream/25" />
-            <div className={`h-3.5 rounded bg-cream/25 ${width}`} />
-            <div className="h-3.5 w-2/3 rounded bg-cream/20" />
+    <section className="space-y-6" aria-labelledby="locked-title">
+      <div className="glass rounded-3xl border-amber/35 p-6 sm:p-8">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-xs font-semibold tracking-[0.18em] text-amber">LOCKED PREVIEW・答案就在眼前</p>
+            <h2 id="locked-title" className="mt-1 font-display text-2xl font-semibold">
+              已為你擬好 3 組高情商回訊草稿
+            </h2>
           </div>
-        ))}
-      </div>
-      <div className="absolute inset-0 flex flex-col items-center justify-center bg-ink/45 px-6 text-center">
-        <h2 id="locked-title" className="font-display text-2xl font-semibold">
-          還有 70% 的內容等你解鎖
-        </h2>
-        <ul className="mt-4 space-y-1 text-cream/90">
-          {sections.map((section) => (
-            <li key={section}>{section}</li>
+          <span className="rounded-full border border-amber/40 bg-amber/15 px-3 py-1 text-xs font-semibold text-amber">
+            🔒 解鎖後一鍵複製
+          </span>
+        </div>
+
+        <div className="mt-5 grid gap-4">
+          {cards.map((item) => (
+            <article
+              key={item.style}
+              className="relative overflow-hidden rounded-2xl border border-whisky/25 bg-black/35 p-5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-whisky">{item.style}</h3>
+                <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-xs text-mist">🔒 已鎖定</span>
+              </div>
+              <p className="mt-3 text-base leading-relaxed">
+                <span className="font-medium text-cream">{item.prefix}</span>
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none ml-0.5 select-none text-cream/80 blur-[5px]"
+                >
+                  {item.masked_tail}
+                </span>
+              </p>
+              <p className="mt-3 text-xs text-mist">
+                解鎖完整報告後可查看完整回訊、背後原理與最佳傳送時機
+              </p>
+            </article>
           ))}
-        </ul>
+        </div>
+      </div>
+
+      <div className="glass rounded-3xl border-whisky/30 p-6 sm:p-8">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-xs font-semibold tracking-[0.18em] text-whisky">VOICE BRIEFING・深夜調酒師親聲拆解</p>
+            <h3 className="mt-1 font-display text-2xl font-semibold">45 秒專屬語音錦囊播放器</h3>
+          </div>
+          <span className="rounded-full bg-white/10 px-3 py-1 text-xs text-mist">🔒 00:45 已備妥</span>
+        </div>
+
+        <div className="mt-5 flex flex-col gap-4 rounded-2xl border border-whisky/20 bg-black/40 p-4 sm:flex-row sm:items-center">
+          <div className="flex size-12 shrink-0 items-center justify-center rounded-full border border-amber/40 bg-amber/15 text-lg text-amber">
+            🔒
+          </div>
+          <div className="flex-1">
+            <div className="flex h-10 items-center gap-1.5" aria-hidden="true">
+              {WAVE_BARS.map((height, idx) => (
+                <span
+                  key={idx}
+                  className="w-1.5 rounded-full bg-gradient-to-t from-whisky/40 to-amber/75 opacity-70"
+                  style={{ height: height + "%" }}
+                />
+              ))}
+            </div>
+            <div className="mt-1.5 flex items-center justify-between text-xs text-mist">
+              <span>為這段對話量身錄製的專屬建議（付款後立即解鎖下載 MP3）</span>
+              <span>00:45</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber/25 bg-amber/[0.06] px-4 py-3">
+          <p className="text-sm text-cream/90">想先感受深夜調酒師的真實台灣女聲語氣？</p>
+          <DemoVoiceButton compact />
+        </div>
+
+        {sections.length > 0 && (
+          <div className="mt-5 border-t border-whisky/15 pt-4">
+            <p className="text-xs font-semibold text-mist">完整報告還包含以下 70% 深度內容：</p>
+            <ul className="mt-2 flex flex-wrap gap-2 text-xs text-cream/85">
+              {sections.map((section) => (
+                <li key={section} className="rounded-full bg-white/5 px-3 py-1">
+                  ✓ {section}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </div>
     </section>
   );
@@ -246,4 +350,5 @@ export function ReportView({ order, report, token }: { order: Order; report: Rep
     </div>
   );
 }
-
+
+

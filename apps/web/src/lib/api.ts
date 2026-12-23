@@ -2,6 +2,8 @@ export type PlanCode = "SINGLE_199" | "PASS_599";
 
 export type Reply = { style: string; message: string; reason: string; timing: string };
 
+export type ReplyPreview = { style: string; prefix: string; masked_tail: string };
+
 export type Report = {
   overview: string;
   subtext_cards: { quote: string; surface: string; subtext: string }[];
@@ -22,6 +24,9 @@ export type Order = {
     relationship_temperature: number;
     emotion_tags: string[];
     diagnosis: string;
+    power_dynamic?: string;
+    fatal_minefield?: string;
+    reply_previews?: ReplyPreview[];
     hidden_clue_count?: number;
     teaser_hook?: string;
     has_compatibility_bonus?: boolean;

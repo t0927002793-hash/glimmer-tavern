@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { DemoVoiceButton } from "@/components/demo-voice-button";
 import { getPassDailyLimit } from "@/lib/site";
 
 const steps = [
@@ -217,9 +218,17 @@ export default function HomePage() {
       </section>
 
       <section id="plans" className="mx-auto max-w-6xl scroll-mt-20 px-5 py-14" aria-labelledby="plans-title">
-        <h2 id="plans-title" className="font-display text-3xl font-semibold">
-          方案與價格
-        </h2>
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <h2 id="plans-title" className="font-display text-3xl font-semibold">
+              方案與價格
+            </h2>
+            <p className="mt-2 text-sm text-mist">
+              先聽聽深夜調酒師的真實台灣女聲語音錦囊質感，再決定是否解鎖。
+            </p>
+          </div>
+          <DemoVoiceButton />
+        </div>
         <div className="mt-10 grid gap-6 md:grid-cols-2">
           <Plan
             name="微光情感對話策略分析報告"

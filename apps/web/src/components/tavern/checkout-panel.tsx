@@ -41,6 +41,10 @@ export function CheckoutPanel({ order, token, initialPlan, confirming }: Props) 
   const [checkout, setCheckout] = useState<Checkout | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [waitlistContact, setWaitlistContact] = useState("");
+  const [waitlistBusy, setWaitlistBusy] = useState(false);
+  const [waitlistDone, setWaitlistDone] = useState("");
+  const [waitlistErr, setWaitlistErr] = useState("");
 
   async function run(name: string, task: () => Promise<void>) {
     setBusy(name);
@@ -65,6 +69,34 @@ export function CheckoutPanel({ order, token, initialPlan, confirming }: Props) 
       const body = JSON.stringify({ order_no: order.order_no });
       submitToGateway(await api("/payments/newebpay/create", { method: "POST", body }, token));
     });
+
+  async function submitWaitlist(event: React.FormEvent) {
+    event.preventDefault();
+    const cleaned = waitlistContact.trim();
+    if (cleaned.length < 3) {
+      setWaitlistErr("請輸入有效的 Email 或 IG／Threads 帳號");
+      return;
+    }
+    setWaitlistBusy(true);
+    setWaitlistErr("");
+    setWaitlistDone("");
+    try {
+      const res = await api<{ ok: boolean; message: string; remaining_spots?: number }>("/waitlist", {
+        method: "POST",
+        body: JSON.stringify({
+          contact: cleaned,
+          order_no: checkout?.order_no ?? order.order_no,
+          plan_code: checkout?.plan_code ?? plan,
+        }),
+      });
+      setWaitlistDone(res.message);
+      setWaitlistContact("");
+    } catch (reason) {
+      setWaitlistErr(errorText(reason));
+    } finally {
+      setWaitlistBusy(false);
+    }
+  }
 
   if (order.status === "PENDING_MANUAL" || confirming) {
     return (
@@ -161,18 +193,54 @@ export function CheckoutPanel({ order, token, initialPlan, confirming }: Props) 
           )}
 
           {!checkout.newebpay && (
-            <div className="rounded-2xl border border-amber/40 bg-amber/10 p-6 text-center" role="status">
-              <p className="text-sm tracking-wide text-mist">付款方式</p>
-              <p className="mt-3 text-lg font-semibold leading-relaxed text-cream">
-                {checkout.status_message ?? NEWEBPAY_PENDING}
-              </p>
-              <p className="mt-3 text-sm text-mist">
-                通道開通後即可在此直接付款，付款成功由系統自動對帳並即時開通。如有疑問，請來信{" "}
-                <a href="mailto:t0927002793@gmail.com" className="text-whisky underline underline-offset-4">
-                  t0927002793@gmail.com
-                </a>
-                。
-              </p>
+            <div className="space-y-5">
+              <div className="rounded-2xl border border-amber/40 bg-amber/10 p-6 text-center" role="status">
+                <p className="text-sm tracking-wide text-mist">付款方式</p>
+                <p className="mt-3 text-lg font-semibold leading-relaxed text-cream">
+                  {checkout.status_message ?? NEWEBPAY_PENDING}
+                </p>
+                <p className="mt-3 text-sm text-mist">
+                  通道開通後即可在此直接付款，付款成功由系統自動對帳並即時開通。如有疑問，請來信{" "}
+                  <a href="mailto:t0927002793@gmail.com" className="text-whisky underline underline-offset-4">
+                    t0927002793@gmail.com
+                  </a>
+                  。
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-amber/55 bg-gradient-to-br from-amber/15 via-black/40 to-whisky/10 p-6">
+                <p className="text-base font-semibold leading-relaxed text-amber">
+                  🔥 試營運搶先卡位：留下 Email 或 IG/Threads 帳號，金流開通第一時間寄送『NT$99 首發半價解鎖碼』（限額前 50 名）
+                </p>
+                <form onSubmit={(e) => void submitWaitlist(e)} className="mt-4 flex flex-col gap-3 sm:flex-row">
+                  <input
+                    type="text"
+                    value={waitlistContact}
+                    onChange={(e) => setWaitlistContact(e.target.value)}
+                    placeholder="輸入 Email 或 @IG / Threads 帳號"
+                    maxLength={160}
+                    className="flex-1 rounded-xl border border-whisky/35 bg-black/45 px-4 py-3 text-sm text-cream placeholder:text-mist/70 focus:border-amber focus:outline-none"
+                    aria-label="Email 或 IG/Threads 帳號"
+                  />
+                  <button
+                    type="submit"
+                    disabled={waitlistBusy}
+                    className="btn-primary shrink-0 px-6 py-3 text-sm font-semibold"
+                  >
+                    {waitlistBusy ? "卡位中…" : "搶先卡位 NT$99 名額"}
+                  </button>
+                </form>
+                {waitlistDone && (
+                  <p role="status" className="mt-3 rounded-xl border border-emerald-400/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-200">
+                    ✓ {waitlistDone}
+                  </p>
+                )}
+                {waitlistErr && (
+                  <p role="alert" className="mt-3 rounded-xl border border-red-400/40 bg-red-500/10 px-4 py-2.5 text-sm text-red-200">
+                    {waitlistErr}
+                  </p>
+                )}
+              </div>
             </div>
           )}
 

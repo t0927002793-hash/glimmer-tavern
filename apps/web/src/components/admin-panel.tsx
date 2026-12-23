@@ -164,14 +164,29 @@ function ReceiptRow({ receipt, onAction }: { receipt: Receipt; onAction: (id: nu
   );
 }
 
+type WaitlistItem = {
+  id: number;
+  contact: string;
+  order_no: string | null;
+  plan_code: string | null;
+  created_at: string;
+};
+type WaitlistData = { total: number; limit: number; items: WaitlistItem[] };
+
 export function AdminPanel() {
   const [data, setData] = useState<Overview | null>(null);
+  const [waitlist, setWaitlist] = useState<WaitlistData | null>(null);
   const [view, setView] = useState<"loading" | "login" | "ready">("loading");
   const [message, setMessage] = useState("");
 
   const refresh = useCallback(async () => {
     try {
-      setData(await api<Overview>("/admin/overview"));
+      const [ov, wl] = await Promise.all([
+        api<Overview>("/admin/overview"),
+        api<WaitlistData>("/admin/waitlist").catch(() => ({ total: 0, limit: 50, items: [] })),
+      ]);
+      setData(ov);
+      setWaitlist(wl);
       setView("ready");
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) setView("login");
@@ -276,6 +291,52 @@ export function AdminPanel() {
           ))}
         </ul>
       )}
+
+      <section className="mt-10 rounded-3xl border border-amber/35 bg-black/25 p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-2xl font-semibold text-amber">
+              早鳥 NT$99 候補名單（{waitlist?.total ?? 0} / {waitlist?.limit ?? 50}）
+            </h2>
+            <p className="mt-1 text-sm text-mist">
+              藍新金流開通前，於結帳頁留下 Email 或 IG/Threads 帳號卡位的潛在付費名單。
+            </p>
+          </div>
+          <a href="/api/v1/admin/waitlist/export.csv" download className="btn-primary text-sm">
+            一鍵匯出早鳥名單 CSV
+          </a>
+        </div>
+        {!waitlist || waitlist.items.length === 0 ? (
+          <p className="py-8 text-center text-sm text-mist">目前尚無早鳥候補登記。</p>
+        ) : (
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-whisky/20 text-mist">
+                <tr>
+                  <th className="py-2 pr-4">#</th>
+                  <th className="py-2 pr-4">聯絡方式</th>
+                  <th className="py-2 pr-4">訂單編號</th>
+                  <th className="py-2 pr-4">方案</th>
+                  <th className="py-2">登記時間</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-whisky/10">
+                {waitlist.items.map((item) => (
+                  <tr key={item.id}>
+                    <td className="py-2.5 pr-4 text-mist">{item.id}</td>
+                    <td className="py-2.5 pr-4 font-medium text-cream">{item.contact}</td>
+                    <td className="py-2.5 pr-4 text-mist">{item.order_no ?? "—"}</td>
+                    <td className="py-2.5 pr-4 text-mist">{item.plan_code ?? "—"}</td>
+                    <td className="py-2.5 text-mist">
+                      {new Date(item.created_at).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </div>
   );
 }
