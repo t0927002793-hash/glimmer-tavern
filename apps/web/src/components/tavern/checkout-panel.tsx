@@ -210,7 +210,7 @@ export function CheckoutPanel({ order, token, initialPlan, confirming }: Props) 
 
               <div className="rounded-2xl border border-amber/55 bg-gradient-to-br from-amber/15 via-black/40 to-whisky/10 p-6">
                 <p className="text-base font-semibold leading-relaxed text-amber">
-                  🔥 試營運搶先卡位：留下 Email 或 IG/Threads 帳號，金流開通第一時間寄送『NT$99 首發半價解鎖碼』（限額前 50 名）
+                  🔥 首發限量搶先卡位：留下 Email 或 IG/Threads 帳號，金流開通第一時間寄送『NT$99 首發半價解鎖碼』（限額前 50 名）
                 </p>
                 <form onSubmit={(e) => void submitWaitlist(e)} className="mt-4 flex flex-col gap-3 sm:flex-row">
                   <input
