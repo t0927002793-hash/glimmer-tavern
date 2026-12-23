@@ -22,7 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
-from . import ai, elevenlabs_quota, newebpay, qr_image, twqr
+from . import ai, elevenlabs_quota, memory_engine, newebpay, qr_image, twqr
 from .config import AUDIO_DIR, DATA_DIR, RECEIPT_DIR, settings
 from .db import (
     REVENUE_OWNER,
@@ -1171,10 +1171,30 @@ def lounge_status(request: Request, db: Session = Depends(get_db)):
     }
 
 
+@app.get("/api/v1/lounge/memory")
+def lounge_get_memory(
+    visitor_id: str = "",
+    role: Literal["bartender", "listener", "crush_sim"] = "bartender",
+    pass_code: str = "",
+    db: Session = Depends(get_db),
+):
+    mem = memory_engine.get_memory(db, visitor_id=visitor_id, role=role, pass_code=pass_code)
+    return memory_engine.serialize_memory(mem, role)
+
+
+@app.post("/api/v1/lounge/greeting")
+def lounge_greeting(body: LoungeGreetingRequest, db: Session = Depends(get_db)):
+    return memory_engine.generate_returning_greeting(
+        db, visitor_id=body.visitor_id, role=body.role, pass_code=body.pass_code
+    )
+
+
 @app.post("/api/v1/lounge/verify-pass")
 def lounge_verify_pass(body: LoungePassVerifyRequest, request: Request, db: Session = Depends(get_db)):
     limiter.hit(f"pass:{client_ip(request)}", 60, 3600, "嘗試次數過多，請稍後再試")
     active = verify_active_pass(db, body.pass_code)
+    if body.visitor_id.strip():
+        memory_engine.link_visitor_memory_to_pass(db, body.visitor_id, active.code)
     return {"valid": True, "code": active.code, "expires_at": active.expires_at.isoformat()}
 
 

@@ -7,6 +7,7 @@ from tests.conftest import receipt
 
 def test_memory_creation_extraction_greeting_and_pass_merge(client, monkeypatch, new_order, upload_receipt):
     monkeypatch.setattr(settings, "lounge_free_messages_per_ip_per_day", 5)
+    monkeypatch.setattr(settings, "demo_mode", True)
 
     vid = "visitor-test-memory-001"
 
@@ -62,6 +63,7 @@ def test_memory_creation_extraction_greeting_and_pass_merge(client, monkeypatch,
 
 def test_voice_call_free_safety_valve_caps_at_2_turns(client, monkeypatch):
     monkeypatch.setattr(settings, "lounge_free_messages_per_ip_per_day", 5)
+    monkeypatch.setattr(settings, "demo_mode", True)
     monkeypatch.setattr(ai, "synthesize_speech", lambda script, voice=None, gender=None: b"\xff\xfb\x10\xc0" + b"\x00" * 120)
 
     # 前 2 句免費語音通話應回 200 且附 audio_url
