@@ -267,14 +267,20 @@ def synthesize_speech(script: str, voice: str | None = None) -> bytes:
         # 示範用靜音 MP3（32kbps 單聲道，每格 104 bytes）
         return (b"\xff\xfb\x10\xc0" + bytes(100)) * 320
     if settings.tts_provider.lower() == "edge":
-        try:
-            audio = asyncio.run(_edge_tts_bytes(script, voice or settings.edge_tts_voice))
-            if not audio:
-                raise RuntimeError("edge-tts returned empty audio")
-            return audio
-        except Exception as exc:
-            log.error("edge-tts 語音生成失敗：%s", type(exc).__name__)
-            raise HTTPException(502, "語音錦囊生成忙碌中，請稍後再試一次") from exc
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                audio = asyncio.run(_edge_tts_bytes(script, voice or settings.edge_tts_voice))
+                if not audio:
+                    raise RuntimeError("edge-tts returned empty audio")
+                return audio
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    log.warning("edge-tts 首次連線異常（%s），0.3s 後自動重試", type(exc).__name__)
+                    time.sleep(0.3)
+        log.error("edge-tts 語音生成失敗：%s", type(last_exc).__name__)
+        raise HTTPException(502, "語音錦囊生成忙碌中，請稍後再試一次") from last_exc
     try:
         response = client().audio.speech.create(
             model=settings.openai_tts_model,

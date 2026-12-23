@@ -27,6 +27,7 @@ COPY supabase supabase
 COPY start-render.sh ./
 COPY --from=web /build/.next/standalone apps/web
 COPY --from=web /build/.next/static apps/web/.next/static
+COPY --from=web /build/public apps/web/public
 
 RUN useradd --system --no-create-home glimmer \
     && mkdir -p data static/audio static/qr \
