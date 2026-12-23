@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     openai_fallback_models: str = "gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-flash-latest"
     openai_timeout_seconds: float = 18.0
     tts_provider: str = "edge"
+    elevenlabs_api_key: str = ""
+    voice_id_male: str = "E8c1bekb52tdh7tvpKVK"
+    voice_id_female: str = "iCrb0E1mQG2baVhfLIGF"
+    elevenlabs_model_id: str = "eleven_v3"
+    elevenlabs_timeout_seconds: float = 45.0
     edge_tts_voice: str = "zh-TW-HsiaoChenNeural"
     openai_tts_model: str = "tts-1"
     openai_tts_voice: str = "nova"

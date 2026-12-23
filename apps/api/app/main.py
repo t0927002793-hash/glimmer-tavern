@@ -749,11 +749,14 @@ def _synthesize_persona(script: str, gender: str, voice: str, rate: str, pitch: 
     for _ in range(2):
         try:
             try:
+                inspect.signature(ai.synthesize_speech).bind(script, voice=voice, rate=rate, pitch=pitch, gender=gender)
+                return ai.synthesize_speech(script, voice=voice, rate=rate, pitch=pitch, gender=gender)
+            except (ValueError, TypeError):
+                pass
+            try:
                 inspect.signature(ai.synthesize_speech).bind(script, voice=voice, rate=rate, pitch=pitch)
-            except ValueError:
-                return ai.synthesize_speech(script)  # 舊版或不支援聲線參數的合成函式
-            except TypeError:
-                return ai.synthesize_speech(script)  # 測試替身只接受腳本參數
+            except (ValueError, TypeError):
+                return ai.synthesize_speech(script)  # 測試替身或舊版只接受腳本參數
             return ai.synthesize_speech(script, voice=voice, rate=rate, pitch=pitch)
         except HTTPException as exc:
             last = exc
@@ -1207,11 +1210,17 @@ def lounge_chat_endpoint(body: LoungeChatRequest, request: Request, db: Session 
     audio_url: str | None = None
     if not unlocked_by_pass and msg_index == 3:
         clip_id = secrets.token_hex(12)
-        voice = ai.LOUNGE_ROLES[body.role]["voice"]
+        role_spec = ai.LOUNGE_ROLES[body.role]
+        voice = role_spec["voice"]
+        role_gender = role_spec.get("gender", "female")
         short_script = reply.replace("【吧檯教練小提示】", "，").strip()[:95]
         try:
             with _tts_lock:
-                audio_bytes = ai.synthesize_speech(short_script, voice=voice)
+                try:
+                    inspect.signature(ai.synthesize_speech).bind(short_script, voice=voice, gender=role_gender)
+                    audio_bytes = ai.synthesize_speech(short_script, voice=voice, gender=role_gender)
+                except (ValueError, TypeError):
+                    audio_bytes = ai.synthesize_speech(short_script, voice=voice)
                 path = AUDIO_DIR / f"lounge-{clip_id}.mp3"
                 tmp = path.with_suffix(".part")
                 tmp.write_bytes(audio_bytes)

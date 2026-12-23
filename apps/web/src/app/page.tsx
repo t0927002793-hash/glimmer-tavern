@@ -237,7 +237,7 @@ export default function HomePage() {
               方案與價格
             </h2>
             <p className="mt-2 text-sm text-mist">
-              先聽聽深夜調酒師的真實台灣女聲語音錦囊質感，再決定是否解鎖。
+              先聽聽男／女調酒師的真實台灣語音錦囊質感，再決定是否解鎖。
             </p>
           </div>
           <DualVoiceButtons compact />

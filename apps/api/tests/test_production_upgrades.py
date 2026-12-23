@@ -152,3 +152,26 @@ def test_twqr_panel_includes_account_name(client, monkeypatch):
     assert twqr_info["bank_name"] == "台北富邦銀行（012）前鎮分行"
     assert twqr_info["account_last5"] == "77981"
     assert twqr_info["account_name"] == "李＊澄（與本站營運者同名帳戶）"
+
+
+def test_elevenlabs_tts_provider_and_tag_stripping(monkeypatch):
+    monkeypatch.setattr(settings, "demo_mode", False)
+    monkeypatch.setattr(settings, "tts_provider", "elevenlabs")
+    monkeypatch.setattr(settings, "elevenlabs_api_key", "sk_test_dummy")
+    monkeypatch.setattr(settings, "voice_id_male", "E8c1bekb52tdh7tvpKVK")
+    monkeypatch.setattr(settings, "voice_id_female", "iCrb0E1mQG2baVhfLIGF")
+
+    captured: list[tuple[str, str, str]] = []
+
+    def fake_eleven(script: str, voice_id: str, model_id: str) -> bytes:
+        captured.append((script, voice_id, model_id))
+        return b"ID3-eleven-mp3"
+
+    monkeypatch.setattr(ai, "_elevenlabs_tts_bytes", fake_eleven)
+    monkeypatch.setattr(settings, "elevenlabs_model_id", "eleven_v3")
+    out_m = ai.synthesize_speech("[sighs] 欸……先別急", gender="male")
+    out_f = ai.synthesize_speech("[chuckles] 嗯……聽話嘛", gender="female")
+    assert out_m == b"ID3-eleven-mp3" and out_f == b"ID3-eleven-mp3"
+    assert captured[0][1] == "E8c1bekb52tdh7tvpKVK" and captured[0][2] == "eleven_v3"
+    assert captured[1][1] == "iCrb0E1mQG2baVhfLIGF" and captured[1][2] == "eleven_v3"
+    assert ai._strip_audio_tags("[sighs] 欸…… [chuckles] 先停一下") == "欸…… 先停一下"
