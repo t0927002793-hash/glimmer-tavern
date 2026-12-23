@@ -73,6 +73,9 @@ log = logging.getLogger("glimmer")
 CONSENT_VERSION = "2026-12-23"
 MAX_RECEIPTS_PER_ORDER = 5
 LOCKED_SECTIONS = ["深度底牌拆解", "對方的真實顧慮", "3 組複製貼上回訊", "45 秒專屬語音錦囊"]
+NEWEBPAY_PENDING_MESSAGE = (
+    "本站採用藍新金流（NewebPay）第三方安全支付（信用卡／ATM 虛擬帳號／超商代碼），金流通道開通作業中"
+)
 _tts_lock = threading.Lock()
 
 
@@ -109,6 +112,11 @@ async def _purge_loop() -> None:
 async def lifespan(_app: FastAPI):
     settings.check()
     init_db()
+    if not settings.twqr_enabled:
+        # 只走第三方金流時，啟動即清除資料庫內殘留的私人收款碼
+        with SessionLocal() as db:
+            if qr_image.remove(db):
+                log.info("已清除資料庫內的舊收款碼")
     if not settings.admin_password:
         log.warning("尚未設定 ADMIN_PASSWORD，管理後台停用中")
     if settings.demo_mode:
@@ -309,6 +317,8 @@ def twqr_panel(db: Session) -> dict:
 @app.get(qr_image.ENDPOINT)
 def twqr_qr_image(db: Session = Depends(get_db)):
     """結帳頁與後台共用的收款碼圖片；收款碼本來就要給付款人看，因此不需登入。"""
+    if not settings.twqr_enabled:
+        raise HTTPException(404, "尚未設定收款碼")
     image = qr_image.current(db)
     if image is None:
         raise HTTPException(404, "尚未設定收款碼")
@@ -331,14 +341,21 @@ def checkout(body: CheckoutRequest, order: Order = Depends(current_order), db: S
     db.commit()
     if not changed:
         raise HTTPException(409, "訂單已付款或正在審核，無法變更方案")
-    return {
+    newebpay_ready = settings.newebpay_enabled and settings.newebpay_ready
+    result = {
         "order_no": order.order_no,
         "plan_code": body.plan_code,
         "plan_name": PLANS[body.plan_code]["name"],
         "amount": amount,
+        "mode": settings.payment_mode,
         "twqr": twqr_panel(db) if settings.twqr_enabled else None,
-        "newebpay": settings.newebpay_enabled and settings.newebpay_ready,
+        "newebpay": newebpay_ready,
+        "newebpay_ready": newebpay_ready,
     }
+    # 藍新正式金鑰尚未填入：仍回 200，由前端顯示「金流通道開通作業中」
+    if settings.newebpay_enabled and not newebpay_ready:
+        result["status_message"] = NEWEBPAY_PENDING_MESSAGE
+    return result
 
 
 def require_payable(order: Order) -> tuple[str, int]:
@@ -625,6 +642,15 @@ def admin_overview(db: Session = Depends(get_db)):
             for item in receipts
         ],
     }
+
+
+@app.delete("/api/v1/admin/twqr/qr-image", dependencies=[Depends(require_admin)])
+def admin_delete_qr(request: Request, db: Session = Depends(get_db)):
+    """徹底刪除資料庫內保存的收款碼圖片。"""
+    removed = qr_image.remove(db)
+    log.warning("收款碼已由後台刪除 ip=%s removed=%s", client_ip(request), removed)
+    image = qr_image.current(db) if settings.twqr_enabled else None
+    return {"removed": removed, "remaining_source": image.source if image else None}
 
 
 @app.post("/api/v1/admin/twqr/image", dependencies=[Depends(require_admin)])

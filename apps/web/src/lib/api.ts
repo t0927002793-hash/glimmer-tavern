@@ -40,6 +40,9 @@ export type Checkout = {
   amount: number;
   twqr: { bank_name: string; account_last5: string | null; account_name?: string | null; image_url: string | null } | null;
   newebpay: boolean;
+  mode?: "TWQR_AI" | "NEWEBPAY" | "BOTH";
+  newebpay_ready?: boolean;
+  status_message?: string;
 };
 
 export class ApiError extends Error {

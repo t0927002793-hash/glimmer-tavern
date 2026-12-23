@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(os.environ.get("GLIMMER_ROOT") or Path(__file__).resolve().parents[3]).resolve()
@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     # 網址未填時依序採用 Render 自動配發的網址、本機；網域未填時取自網址
     domain: str = ""
     next_public_site_url: str = ""
+    site_url_override: str = Field(default="", validation_alias="SITE_URL")
     render_external_url: str = ""
     admin_password: str = ""
     jwt_secret: str = ""
@@ -55,7 +56,7 @@ class Settings(BaseSettings):
     support_chat_per_ip_per_day: int = 10
     max_image_upload_mb: int = 5
 
-    twqr_bank_name: str = "台北富邦銀行"
+    twqr_bank_name: str = ""
     twqr_account_last5: str = ""
     twqr_account_name: str = ""
     twqr_image_filename: str = "fubon_twqr.png"
@@ -76,7 +77,10 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _derive_site(self) -> "Settings":
         self.next_public_site_url = (
-            self.next_public_site_url or self.render_external_url or "http://localhost:3000"
+            self.next_public_site_url
+            or self.site_url_override
+            or self.render_external_url
+            or "http://localhost:3000"
         )
         self.domain = self.domain or urlparse(self.next_public_site_url).hostname or "localhost"
         return self

@@ -21,7 +21,7 @@ services:
       - key: JWT_SECRET
         generateValue: true
       - key: PAYMENT_MODE
-        value: TWQR_AI
+        value: NEWEBPAY
       # 1.01＝關閉自動放行，所有轉帳都由您在 /admin 核對富邦入帳後核准
       - key: TWQR_MIN_CONFIDENCE
         value: "1.01"

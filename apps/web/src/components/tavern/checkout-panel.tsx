@@ -1,11 +1,11 @@
 "use client";
 
-import Image from "next/image";
 import Link from "next/link";
 import { useState } from "react";
 import { api, errorText, type Checkout, type Order, type PlanCode } from "@/lib/api";
-import { CopyButton } from "./copy-button";
-import { IMAGE_ACCEPT } from "./upload-form";
+
+const NEWEBPAY_PENDING =
+  "本站採用藍新金流（NewebPay）第三方安全支付（信用卡／ATM 虛擬帳號／超商代碼），金流通道開通作業中";
 
 const plans: { code: PlanCode; name: string; price: number; note: string }[] = [
   { code: "SINGLE_199", name: "單次完整報告", price: 199, note: "解鎖這段對話的完整分析與語音錦囊" },
@@ -35,7 +35,7 @@ function submitToGateway(form: { action: string; fields: Record<string, string> 
   element.submit();
 }
 
-export function CheckoutPanel({ order, token, initialPlan, confirming, onOrder }: Props) {
+export function CheckoutPanel({ order, token, initialPlan, confirming }: Props) {
   const [plan, setPlan] = useState<PlanCode>(initialPlan);
   const [agreed, setAgreed] = useState(false);
   const [checkout, setCheckout] = useState<Checkout | null>(null);
@@ -64,20 +64,6 @@ export function CheckoutPanel({ order, token, initialPlan, confirming, onOrder }
     run("online", async () => {
       const body = JSON.stringify({ order_no: order.order_no });
       submitToGateway(await api("/payments/newebpay/create", { method: "POST", body }, token));
-    });
-
-  const verifyReceipt = (file: File) =>
-    run("receipt", async () => {
-      const body = new FormData();
-      body.set("order_no", order.order_no);
-      body.set("image", file);
-      const result = await api<{ result: string; message: string; order: Order }>(
-        "/payments/twqr/verify",
-        { method: "POST", body },
-        token,
-      );
-      onOrder(result.order);
-      if (result.result === "REJECTED") setError(result.message);
     });
 
   if (order.status === "PENDING_MANUAL" || confirming) {
@@ -174,16 +160,21 @@ export function CheckoutPanel({ order, token, initialPlan, confirming, onOrder }
             </button>
           )}
 
-          {checkout.twqr && (
-            <TwqrPanel
-              info={checkout.twqr}
-              amount={checkout.amount}
-              busy={busy === "receipt"}
-              disabled={Boolean(busy)}
-              onReceipt={(file) => void verifyReceipt(file)}
-            />
+          {!checkout.newebpay && (
+            <div className="rounded-2xl border border-amber/40 bg-amber/10 p-6 text-center" role="status">
+              <p className="text-sm tracking-wide text-mist">付款方式</p>
+              <p className="mt-3 text-lg font-semibold leading-relaxed text-cream">
+                {checkout.status_message ?? NEWEBPAY_PENDING}
+              </p>
+              <p className="mt-3 text-sm text-mist">
+                通道開通後即可在此直接付款，付款成功由系統自動對帳並即時開通。如有疑問，請來信{" "}
+                <a href="mailto:t0927002793@gmail.com" className="text-whisky underline underline-offset-4">
+                  t0927002793@gmail.com
+                </a>
+                。
+              </p>
+            </div>
           )}
-          {!checkout.newebpay && !checkout.twqr && <p>付款服務設定中，請稍後再試或聯絡客服。</p>}
 
           <button
             type="button"
@@ -217,74 +208,5 @@ function PolicyLink({ href, children }: { href: string; children: string }) {
     <Link href={href} target="_blank" className="text-whisky underline underline-offset-4">
       {children}
     </Link>
-  );
-}
-
-function TwqrPanel(props: {
-  info: NonNullable<Checkout["twqr"]>;
-  amount: number;
-  busy: boolean;
-  disabled: boolean;
-  onReceipt: (file: File) => void;
-}) {
-  const { info, amount } = props;
-  return (
-    <div className="rounded-2xl bg-black/25 p-5 sm:p-6">
-      <h3 className="text-lg font-semibold">掃碼轉帳</h3>
-      <div className="mt-5 grid gap-6 sm:grid-cols-[13rem_1fr]">
-        {info.image_url ? (
-          <div className="text-center">
-            <Image
-              unoptimized
-              src={info.image_url}
-              alt={`${info.bank_name} TWQR 收款碼`}
-              width={208}
-              height={208}
-              className="mx-auto h-auto w-52 rounded-xl bg-white p-2"
-            />
-            <a href={info.image_url} download className="mt-3 inline-block text-sm text-whisky underline">
-              儲存收款碼
-            </a>
-          </div>
-        ) : (
-          <p className="grid min-h-52 place-items-center rounded-xl border border-dashed border-whisky/35 p-5 text-center text-sm text-mist">
-            收款碼準備中，請稍後再試，或聯絡客服取得付款方式
-          </p>
-        )}
-        <ol className="list-decimal space-y-3 pl-5">
-          <li>用支援 TWQR 的銀行 App 掃描，或先儲存收款碼再從相簿讀取。</li>
-          <li>
-            <span className="flex flex-wrap items-center gap-3">
-              輸入金額 NT${amount}
-              <CopyButton text={String(amount)} label="複製金額" />
-            </span>
-          </li>
-          <li>
-            確認收款銀行為{info.bank_name}
-            {info.account_last5 && `，帳號末五碼 ${info.account_last5}`}
-            {info.account_name && `，戶名 ${info.account_name}`}。
-          </li>
-          <li>轉帳成功後截圖，需看得到金額、交易時間與交易序號。</li>
-        </ol>
-      </div>
-      <label
-        className={`btn-primary mt-6 w-full has-focus-visible:outline-2 has-focus-visible:outline-cream ${
-          props.disabled ? "pointer-events-none opacity-60" : ""
-        }`}
-      >
-        <input
-          type="file"
-          accept={IMAGE_ACCEPT}
-          className="sr-only"
-          disabled={props.disabled}
-          onChange={(event) => {
-            const file = event.target.files?.[0];
-            event.target.value = "";
-            if (file) props.onReceipt(file);
-          }}
-        />
-        {props.busy ? "正在核對付款，請稍候…" : "我已轉帳，上傳成功截圖"}
-      </label>
-    </div>
   );
 }

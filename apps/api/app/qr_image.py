@@ -95,3 +95,13 @@ def save(db: Session, content: bytes) -> None:
     value = f"data:{mime};base64,{base64.b64encode(buffer.getvalue()).decode()}"
     db.merge(AppSetting(key=SETTING_KEY, value=value))
     db.commit()
+
+
+def remove(db: Session) -> bool:
+    """刪除資料庫內保存的收款碼，回傳原本是否有紀錄。"""
+    stored = db.get(AppSetting, SETTING_KEY)
+    if stored is None:
+        return False
+    db.delete(stored)
+    db.commit()
+    return True
