@@ -42,6 +42,8 @@ type LoungeChatResponse = {
   unlocked_by_pass: boolean;
   audio_url: string | null;
   paywall_required: boolean;
+  voice_quota_exhausted?: boolean;
+  voice_quota_notice?: string;
   memory_updated?: boolean;
   memory_teaser?: string;
   memory_snapshot?: MemorySnapshot | null;
@@ -137,6 +139,7 @@ export function LoungeClient() {
   const searchParams = useSearchParams();
   const initialRoleParam = searchParams.get("role");
   const previewMode = searchParams.get("preview");
+  const urlPassParam = (searchParams.get("pass") || "").trim().toUpperCase();
   const autoOpenCall = searchParams.get("call") === "1";
 
   const initialRole: RoleId =
@@ -182,6 +185,8 @@ export function LoungeClient() {
   const recognitionRef = useRef<unknown>(null);
   const [callTextOnly, setCallTextOnly] = useState(false);
   const [callTapToPlayUrl, setCallTapToPlayUrl] = useState("");
+  const [vipToast, setVipToast] = useState("");
+  const [voiceQuotaNotice, setVoiceQuotaNotice] = useState("");
 
   const roleMeta = ROLES.find((r) => r.id === activeRole) ?? ROLES[0];
   const messages = threads[activeRole];
@@ -210,6 +215,34 @@ export function LoungeClient() {
     } catch {
       /* ignore */
     }
+    if (urlPassParam) {
+      // 一鍵入座連結：自動驗證並綁定，隨即把 pass 從網址列移除，避免截圖外洩
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("pass");
+        const cleaned = url.pathname + (url.searchParams.toString() ? "?" + url.searchParams.toString() : "") + url.hash;
+        window.history.replaceState(null, "", cleaned);
+      } catch {
+        /* ignore */
+      }
+      void api<{ valid: boolean; code: string; is_permanent?: boolean }>("/lounge/verify-pass", {
+        method: "POST",
+        body: JSON.stringify({ pass_code: urlPassParam, visitor_id: vid }),
+      })
+        .then((res) => {
+          setPassCode(res.code);
+          setPassInput(res.code);
+          setShowCliffhangerLock(false);
+          setCallPaywallMsg("");
+          setVipToast(res.is_permanent ? "♾️ 歡迎回來，VIP 黑卡已為你開好包廂" : "🔑 專屬包廂已為你開好，記憶會一直延續");
+          try {
+            window.localStorage.setItem(PASS_STORAGE_KEY, res.code);
+          } catch {
+            /* ignore */
+          }
+        })
+        .catch((reason) => setPassNotice(errorText(reason)));
+    }
     void api<LoungeStatus>("/lounge/status")
       .then((res) => {
         setFreeLimit(res.free_limit);
@@ -218,6 +251,12 @@ export function LoungeClient() {
       })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!vipToast) return;
+    const t = setTimeout(() => setVipToast(""), 5000);
+    return () => clearTimeout(t);
+  }, [vipToast]);
 
   // Fetch private memory & returning-guest dynamic greeting when role/visitor changes
   useEffect(() => {
@@ -306,6 +345,7 @@ export function LoungeClient() {
         isVoiceGift: Boolean(res.audio_url),
       };
       setThreads((prev) => ({ ...prev, [activeRole]: [...prev[activeRole], replyMsg] }));
+      if (res.voice_quota_notice) setVoiceQuotaNotice(res.voice_quota_notice);
       setRemainingFree(res.remaining_free);
       if (res.memory_snapshot) setMemory(res.memory_snapshot);
       if (res.memory_updated && res.memory_teaser) triggerMemoryToast(res.memory_teaser);
@@ -347,7 +387,8 @@ export function LoungeClient() {
           voice_call: true,
         }),
       });
-      setCallCaption(res.reply);
+      setCallCaption(res.voice_quota_notice ? res.reply + "\n\n" + res.voice_quota_notice : res.reply);
+      if (res.voice_quota_notice) setVoiceQuotaNotice(res.voice_quota_notice);
       setCallTurns((n) => n + 1);
       setRemainingFree(res.remaining_free);
       if (res.memory_snapshot) setMemory(res.memory_snapshot);
@@ -507,6 +548,16 @@ export function LoungeClient() {
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-8 sm:px-5 sm:py-10">
+      {vipToast && (
+        <div className="fixed top-20 left-1/2 z-50 -translate-x-1/2 rounded-full border border-amber/60 bg-ink/95 px-5 py-2 text-sm font-medium text-amber shadow-[0_0_25px_rgba(224,159,62,0.35)] backdrop-blur-md">
+          {vipToast}
+        </div>
+      )}
+      {voiceQuotaNotice && (
+        <div className="mx-auto mb-3 max-w-2xl rounded-2xl border border-amber/30 bg-amber/10 px-4 py-2 text-center text-xs leading-relaxed text-amber">
+          {voiceQuotaNotice}
+        </div>
+      )}
       {/* Memory Sparkle Toast */}
       {memoryToast && (
         <div className="fixed top-20 right-4 z-50 rounded-full border border-amber/50 bg-ink/95 px-4 py-2 text-sm font-medium text-amber shadow-[0_0_25px_rgba(224,159,62,0.35)] backdrop-blur-md">

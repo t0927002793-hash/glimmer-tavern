@@ -319,7 +319,24 @@ function ElevenLabsQuotaBanner({
 
 type ManualPass = {
   code: string;
-  plan: "seven_day" | "single_night" | null;
+  plan: "seven_day" | "single_night" | "vip_black" | null;
+  is_permanent?: boolean;
+  telemetry?: {
+    last_active_at: string | null;
+    primary_role: string | null;
+    role_counts: Record<string, number>;
+    total_text_turns: number;
+    voice_date: string;
+    today_voice_turns: number;
+    voice_daily_limit: number;
+    warmth_degree: number | null;
+  };
+  memory_preview?: {
+    preferred_nickname: string;
+    habit_count: number;
+    habit_summary: string;
+    memory_rows: number;
+  };
   label: string | null;
   hours: number | null;
   note: string;
@@ -330,7 +347,7 @@ type ManualPass = {
 
 function ManualPassIssuer() {
   const [note, setNote] = useState("");
-  const [busy, setBusy] = useState<"seven_day" | "single_night" | null>(null);
+  const [busy, setBusy] = useState<"seven_day" | "single_night" | "vip_black" | null>(null);
   const [latest, setLatest] = useState<ManualPass | null>(null);
   const [items, setItems] = useState<ManualPass[]>([]);
   const [msg, setMsg] = useState("");
@@ -349,7 +366,7 @@ function ManualPassIssuer() {
     void load();
   }, [load]);
 
-  async function issue(plan: "seven_day" | "single_night") {
+  async function issue(plan: "seven_day" | "single_night" | "vip_black") {
     setBusy(plan);
     setMsg("");
     try {
@@ -374,6 +391,19 @@ function ManualPassIssuer() {
     }
   }
 
+  const entryLink = (code: string) => window.location.origin + "/lounge?pass=" + encodeURIComponent(code);
+  async function copyLink(code: string) {
+    try {
+      await navigator.clipboard.writeText(entryLink(code));
+      setCopied("link:" + code);
+      setTimeout(() => setCopied(""), 2000);
+    } catch {
+      setMsg("無法自動複製，請手動複製：" + entryLink(code));
+    }
+  }
+  const roleName = (r: string | null | undefined) =>
+    ({ bartender: "吧檯", listener: "傾聽者", crush_sim: "心動對象" } as Record<string, string>)[r ?? ""] ?? "—";
+
   const fmt = (iso: string) => new Date(iso).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
 
   return (
@@ -389,12 +419,15 @@ function ManualPassIssuer() {
         onChange={(e) => setNote(e.target.value)}
         placeholder="備註（選填）：客人 IG／LINE 帳號或轉帳末五碼"
       />
-      <div className="mt-4 grid gap-3 sm:grid-cols-2">
+      <div className="mt-4 grid gap-3 sm:grid-cols-3">
         <button type="button" disabled={busy !== null} onClick={() => void issue("seven_day")} className="btn-primary px-4 py-3 text-sm">
           {busy === "seven_day" ? "核發中…" : "一鍵核發 7 日專屬包廂通行碼（NT$599，168 小時）"}
         </button>
         <button type="button" disabled={busy !== null} onClick={() => void issue("single_night")} className="btn-primary px-4 py-3 text-sm">
           {busy === "single_night" ? "核發中…" : "一鍵核發單晚微光特調解鎖碼（NT$199，24 小時單晚通行）"}
+        </button>
+        <button type="button" disabled={busy !== null} onClick={() => void issue("vip_black")} className="btn-primary border border-amber/70 bg-black px-4 py-3 text-sm text-amber">
+          {busy === "vip_black" ? "核發中…" : "♾️ 核發永久 VIP 黑卡（全角色通用）"}
         </button>
       </div>
       {msg && <p className="mt-3 text-xs text-rose-300">{msg}</p>}
@@ -404,12 +437,15 @@ function ManualPassIssuer() {
           <button type="button" onClick={() => void copy(latest.code)} className="btn-ghost px-3 py-1.5 text-xs">
             {copied === latest.code ? "已複製 ✓" : "一鍵複製"}
           </button>
+          <button type="button" onClick={() => void copyLink(latest.code)} className="btn-ghost px-3 py-1.5 text-xs">
+            {copied === "link:" + latest.code ? "連結已複製 ✓" : "🔗 複製專屬入座連結"}
+          </button>
           <span className="text-xs text-mist">
-            {latest.label}｜到期 {fmt(latest.expires_at)}
+            {latest.label}｜{latest.is_permanent ? "永久有效" : "到期 " + fmt(latest.expires_at)}
           </span>
         </div>
       )}
-      <h3 className="mt-6 text-sm font-semibold text-cream">最近手動核發的通行碼</h3>
+      <h3 className="mt-6 text-sm font-semibold text-cream">最近手動核發的通行碼・封測體驗觀察</h3>
       {items.length === 0 ? (
         <p className="mt-2 text-xs text-mist">尚未手動核發任何通行碼。</p>
       ) : (
@@ -417,27 +453,50 @@ function ManualPassIssuer() {
           <table className="w-full text-left text-xs">
             <thead className="border-b border-whisky/20 text-mist">
               <tr>
-                <th className="py-2 pr-4">通行碼</th>
+                <th className="py-2 pr-4">通行碼／入座連結</th>
                 <th className="py-2 pr-4">方案</th>
                 <th className="py-2 pr-4">備註</th>
                 <th className="py-2 pr-4">到期</th>
-                <th className="py-2">狀態</th>
+                <th className="py-2 pr-4">狀態</th>
+                <th className="py-2 pr-4">最後活躍</th>
+                <th className="py-2 pr-4">主要互動角色</th>
+                <th className="py-2 pr-4">累計文字輪數</th>
+                <th className="py-2 pr-4">今日語音／通話</th>
+                <th className="py-2 pr-4">微醺默契度</th>
+                <th className="py-2">記憶萃取預覽</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-whisky/10">
-              {items.map((it) => (
+              {items.map((it) => {
+                const t = it.telemetry;
+                const m = it.memory_preview;
+                return (
                 <tr key={it.code}>
                   <td className="py-2 pr-4">
                     <button type="button" onClick={() => void copy(it.code)} className="font-mono text-cream underline-offset-2 hover:underline" title="點一下複製">
                       {copied === it.code ? "已複製 ✓" : it.code}
                     </button>
+                    <button type="button" onClick={() => void copyLink(it.code)} className="mt-1 block whitespace-nowrap text-amber underline-offset-2 hover:underline">
+                      {copied === "link:" + it.code ? "連結已複製 ✓" : "🔗 複製專屬入座連結"}
+                    </button>
                   </td>
                   <td className="py-2 pr-4 text-mist">{it.label ?? "—"}</td>
                   <td className="py-2 pr-4 text-mist">{it.note || "—"}</td>
-                  <td className="py-2 pr-4 text-mist">{fmt(it.expires_at)}</td>
-                  <td className="py-2 text-mist">{it.active ? "有效" : "已到期"}</td>
+                  <td className="py-2 pr-4 text-mist">{it.is_permanent ? "永久" : fmt(it.expires_at)}</td>
+                  <td className="py-2 pr-4 text-mist">{it.active ? "有效" : "已到期"}</td>
+                  <td className="py-2 pr-4 whitespace-nowrap text-mist">{t?.last_active_at ? fmt(t.last_active_at) : "尚未使用"}</td>
+                  <td className="py-2 pr-4 text-mist">{roleName(t?.primary_role)}</td>
+                  <td className="py-2 pr-4 text-mist">{t?.total_text_turns ?? 0}</td>
+                  <td className="py-2 pr-4 text-mist">{(t?.today_voice_turns ?? 0) + " / " + (t?.voice_daily_limit ?? 20)}</td>
+                  <td className="py-2 pr-4 text-mist">{t?.warmth_degree != null ? t.warmth_degree + "°" : "—"}</td>
+                  <td className="py-2 text-mist">
+                    {m && (m.preferred_nickname || m.habit_count > 0)
+                      ? "稱呼：" + (m.preferred_nickname || "—") + "｜習慣 " + m.habit_count + " 項" + (m.habit_summary ? "：" + m.habit_summary : "")
+                      : "尚未寫入記憶"}
+                  </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

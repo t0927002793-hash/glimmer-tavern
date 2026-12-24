@@ -11,7 +11,7 @@ import inspect
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
@@ -39,6 +39,7 @@ from .db import (
     utcnow,
     EarlyBirdWaitlist,
     AppSetting,
+    UserMemory,
 )
 from .ledger import (
     PLANS,
@@ -1194,11 +1195,53 @@ def lounge_greeting(body: LoungeGreetingRequest, db: Session = Depends(get_db)):
 MANUAL_PASS_PLANS = {
     "seven_day": {"hours": 168, "label": "7 日專屬包廂通行碼（NT$599）"},
     "single_night": {"hours": 24, "label": "單晚微光特調解鎖碼（NT$199）"},
+    "vip_black": {
+        "hours": None,
+        "label": "♾️ 永久 VIP 黑卡（全角色通用）",
+        "is_permanent": True,
+        "voice_daily_limit": 20,
+    },
 }
+
+VIP_BLACK_EXPIRES_AT = datetime(2099, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+PASS_VOICE_DAILY_LIMIT = 20
+PASS_VOICE_QUOTA_NOTICE = "今天的語音陪伴已經陪你說滿 20 回合了，先用文字慢慢聊，明天台灣時間 00:00 後語音會自動回滿，我一直都在。"
+
+
+def _taipei_today() -> str:
+    return datetime.now(TAIPEI).strftime("%Y-%m-%d")
+
+
+def _pass_stats(db: Session, code: str) -> dict:
+    row = db.get(AppSetting, f"pass_stats:{code}")
+    if row is None:
+        return {}
+    try:
+        return json.loads(row.value)
+    except ValueError:
+        return {}
+
+
+def _save_pass_stats(db: Session, code: str, stats: dict) -> None:
+    row = db.get(AppSetting, f"pass_stats:{code}")
+    value = json.dumps(stats, ensure_ascii=False)
+    if row is None:
+        db.add(AppSetting(key=f"pass_stats:{code}", value=value))
+    else:
+        row.value = value
+
+
+def _today_voice_turns(stats: dict) -> int:
+    return int(stats.get("today_voice_turns", 0)) if stats.get("voice_date") == _taipei_today() else 0
+
+
+def _lounge_warmth(user_turns: int) -> int:
+    # 與 /lounge 前端一致：持通行碼者從 52° 起，每輪 +6°，上限 92°
+    return min(92, 52 + max(0, user_turns) * 6)
 
 
 class ManualPassRequest(BaseModel):
-    plan: Literal["seven_day", "single_night"]
+    plan: Literal["seven_day", "single_night", "vip_black"]
     note: str = Field(default="", max_length=120)
 
 
@@ -1221,16 +1264,24 @@ def admin_issue_manual_pass(body: ManualPassRequest, db: Session = Depends(get_d
         code = "GLIMMER-" + "-".join(random_code(4) for _ in range(4))
         if db.scalar(select(SevenDayPass).where(SevenDayPass.code == code)) is None:
             break
+    is_permanent = bool(plan.get("is_permanent"))
     row = SevenDayPass(
         code=code,
         source_order_no="MANUAL-" + secrets.token_hex(10).upper(),
         starts_at=now,
-        expires_at=now + timedelta(hours=plan["hours"]),
+        expires_at=VIP_BLACK_EXPIRES_AT if is_permanent else now + timedelta(hours=plan["hours"]),
     )
     db.add(row)
     db.add(AppSetting(
         key=f"manual_pass:{code}",
-        value=json.dumps({"plan": body.plan, "hours": plan["hours"], "label": plan["label"], "note": body.note.strip()}, ensure_ascii=False),
+        value=json.dumps({
+            "plan": body.plan,
+            "hours": plan["hours"],
+            "label": plan["label"],
+            "note": body.note.strip(),
+            "is_permanent": is_permanent,
+            "voice_daily_limit": plan.get("voice_daily_limit", PASS_VOICE_DAILY_LIMIT),
+        }, ensure_ascii=False),
     ))
     db.commit()
     return {
@@ -1239,6 +1290,8 @@ def admin_issue_manual_pass(body: ManualPassRequest, db: Session = Depends(get_d
         "label": plan["label"],
         "hours": plan["hours"],
         "note": body.note.strip(),
+        "is_permanent": is_permanent,
+        "voice_daily_limit": plan.get("voice_daily_limit", PASS_VOICE_DAILY_LIMIT),
         "starts_at": row.starts_at.isoformat(),
         "expires_at": row.expires_at.isoformat(),
     }
@@ -1253,7 +1306,37 @@ def admin_list_manual_passes(db: Session = Depends(get_db)):
     items = []
     for r in rows:
         meta = _manual_meta(db, r.code)
+        stats = _pass_stats(db, r.code)
+        role_counts = stats.get("role_counts") or {}
+        primary_role = max(role_counts, key=role_counts.get) if role_counts else None
+        mems = db.scalars(select(UserMemory).where(UserMemory.pass_code == r.code)).all()
+        nickname = ""
+        habits: list[str] = []
+        for m in sorted(mems, key=lambda m: m.updated_at or m.created_at, reverse=True):
+            if not nickname and m.preferred_nickname:
+                nickname = m.preferred_nickname
+            for h in memory_engine._get_list(m.habits_and_preferences):
+                if h not in habits:
+                    habits.append(h)
+        limit = int(meta.get("voice_daily_limit") or PASS_VOICE_DAILY_LIMIT)
         items.append({
+            "is_permanent": bool(meta.get("is_permanent")),
+            "telemetry": {
+                "last_active_at": stats.get("last_active_at"),
+                "primary_role": primary_role,
+                "role_counts": role_counts,
+                "total_text_turns": int(stats.get("total_text_turns", 0)),
+                "voice_date": _taipei_today(),
+                "today_voice_turns": _today_voice_turns(stats),
+                "voice_daily_limit": limit,
+                "warmth_degree": stats.get("warmth_degree"),
+            },
+            "memory_preview": {
+                "preferred_nickname": nickname,
+                "habit_count": len(habits),
+                "habit_summary": "、".join(h[:18] for h in habits[:3]),
+                "memory_rows": len(mems),
+            },
             "code": r.code,
             "plan": meta.get("plan"),
             "label": meta.get("label"),
@@ -1271,7 +1354,14 @@ def lounge_verify_pass(body: LoungePassVerifyRequest, request: Request, db: Sess
     active = verify_active_pass(db, body.pass_code)
     if body.visitor_id.strip():
         memory_engine.link_visitor_memory_to_pass(db, body.visitor_id, active.code)
-    return {"valid": True, "code": active.code, "expires_at": active.expires_at.isoformat()}
+    meta = _manual_meta(db, active.code)
+    return {
+        "valid": True,
+        "code": active.code,
+        "expires_at": active.expires_at.isoformat(),
+        "plan": meta.get("plan"),
+        "is_permanent": bool(meta.get("is_permanent")),
+    }
 
 
 @app.post("/api/v1/lounge/chat")
@@ -1357,6 +1447,16 @@ def lounge_chat_endpoint(
             consume_ip_daily_quota(db, "lounge_call_free", ip, 2, status_code=402, detail=free_call_detail)
             voice_call_allowed = True
 
+    pass_voice_quota_exhausted = False
+    pass_voice_turn_counted = False
+    if unlocked_by_pass and pcode and body.voice_call:
+        stats = _pass_stats(db, pcode)
+        if _today_voice_turns(stats) >= PASS_VOICE_DAILY_LIMIT:
+            pass_voice_quota_exhausted = True
+            voice_call_allowed = False
+        else:
+            pass_voice_turn_counted = True
+
     # 免費試聊第 3 句短語音 或 語音通話模式：優先命中 SHA-256 磁碟快取（0 扣點），低點數或達日限自動切換預錄百搭彩蛋
     audio_url: str | None = None
     if (not unlocked_by_pass and msg_index == 3) or voice_call_allowed:
@@ -1410,6 +1510,30 @@ def lounge_chat_endpoint(
             log.warning("微醺包廂第 3 句短語音生成略過，切換預錄彩蛋", exc_info=True)
             audio_url = elevenlabs_quota.pick_lounge_preset(body.role, seed_text=f"{visitor_key}:{short_script}")
 
+    if unlocked_by_pass and pcode:
+        try:
+            stats = _pass_stats(db, pcode)
+            today = _taipei_today()
+            used = _today_voice_turns(stats)
+            if pass_voice_turn_counted and audio_url:
+                used += 1
+            role_counts = dict(stats.get("role_counts") or {})
+            role_counts[body.role] = int(role_counts.get(body.role, 0)) + 1
+            stats.update({
+                "last_active_at": utcnow().isoformat(),
+                "role_counts": role_counts,
+                "total_text_turns": int(stats.get("total_text_turns", 0)) + (0 if body.voice_call else 1),
+                "total_voice_call_turns": int(stats.get("total_voice_call_turns", 0)) + (1 if body.voice_call else 0),
+                "voice_date": today,
+                "today_voice_turns": used,
+                "warmth_degree": _lounge_warmth(msg_index),
+            })
+            _save_pass_stats(db, pcode, stats)
+            db.commit()
+        except Exception:
+            db.rollback()
+            log.warning("通行碼封測統計寫入失敗", exc_info=True)
+
     memory_updated = False
     memory_teaser = ""
     memory_snapshot = None
@@ -1436,6 +1560,8 @@ def lounge_chat_endpoint(
         "unlocked_by_pass": unlocked_by_pass,
         "audio_url": audio_url,
         "paywall_required": False,
+        "voice_quota_exhausted": pass_voice_quota_exhausted,
+        "voice_quota_notice": PASS_VOICE_QUOTA_NOTICE if pass_voice_quota_exhausted else "",
         "memory_updated": memory_updated,
         "memory_teaser": memory_teaser,
         "memory_snapshot": memory_snapshot,
