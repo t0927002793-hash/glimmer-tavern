@@ -33,3 +33,55 @@ export function DualVoiceButtons({ className = "", compact = false }: { classNam
   }, []);
 
   function getAudio(voice: Voice) {
+    let audio = audios.current[voice];
+    if (!audio) {
+      audio = new Audio(SOURCES[voice]);
+      audio.preload = "none";
+      audio.addEventListener("ended", () => setPlaying((value) => (value === voice ? null : value)));
+      audios.current[voice] = audio;
+    }
+    return audio;
+  }
+
+  function toggle(voice: Voice) {
+    const audio = getAudio(voice);
+    if (playing === voice) {
+      audio.pause();
+      setPlaying(null);
+      return;
+    }
+    if (currentAudio && currentAudio !== audio) currentAudio.pause();
+    window.dispatchEvent(new Event(STOP_EVENT));
+    currentAudio = audio;
+    audio.currentTime = 0;
+    void audio.play().then(
+      () => setPlaying(voice),
+      () => setPlaying(null),
+    );
+  }
+
+  return (
+    <div className={"flex flex-wrap items-center gap-2.5 " + className}>
+      {(["male", "female"] as Voice[]).map((voice) => {
+        const active = playing === voice;
+        return (
+          <button
+            key={voice}
+            type="button"
+            onClick={() => toggle(voice)}
+            aria-pressed={active}
+            className={
+              "inline-flex items-center justify-center gap-2 rounded-full border font-semibold transition " +
+              (compact ? "px-4 py-2 text-sm " : "px-5 py-2.5 text-sm sm:text-base ") +
+              (active
+                ? "border-amber bg-amber text-ink shadow-[0_0_20px_rgba(232,184,109,0.45)]"
+                : "border-amber/60 bg-gradient-to-r from-amber/25 to-whisky/20 text-amber shadow-[0_0_14px_rgba(232,184,109,0.18)] hover:from-amber/40 hover:to-whisky/30")
+            }
+          >
+            <span>{active ? "⏸ 暫停試聽" : LABELS[voice]}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
