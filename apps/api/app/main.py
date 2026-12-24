@@ -38,6 +38,7 @@ from .db import (
     is_sqlite,
     utcnow,
     EarlyBirdWaitlist,
+    AppSetting,
 )
 from .ledger import (
     PLANS,
@@ -1188,6 +1189,81 @@ def lounge_greeting(body: LoungeGreetingRequest, db: Session = Depends(get_db)):
         db, visitor_id=body.visitor_id, role=body.role, pass_code=body.pass_code
     )
 
+
+
+MANUAL_PASS_PLANS = {
+    "seven_day": {"hours": 168, "label": "7 日專屬包廂通行碼（NT$599）"},
+    "single_night": {"hours": 24, "label": "單晚微光特調解鎖碼（NT$199）"},
+}
+
+
+class ManualPassRequest(BaseModel):
+    plan: Literal["seven_day", "single_night"]
+    note: str = Field(default="", max_length=120)
+
+
+def _manual_meta(db: Session, code: str) -> dict:
+    row = db.get(AppSetting, f"manual_pass:{code}")
+    if row is None:
+        return {}
+    try:
+        return json.loads(row.value)
+    except ValueError:
+        return {}
+
+
+@app.post("/api/v1/admin/passes/manual", dependencies=[Depends(require_admin)])
+def admin_issue_manual_pass(body: ManualPassRequest, db: Session = Depends(get_db)):
+    """金流審核期間的私密接單備案：後台手動核發 7 日（168 小時）或單晚（24 小時）通行碼。"""
+    plan = MANUAL_PASS_PLANS[body.plan]
+    now = utcnow()
+    for _ in range(10):
+        code = "GLIMMER-" + "-".join(random_code(4) for _ in range(4))
+        if db.scalar(select(SevenDayPass).where(SevenDayPass.code == code)) is None:
+            break
+    row = SevenDayPass(
+        code=code,
+        source_order_no="MANUAL-" + secrets.token_hex(10).upper(),
+        starts_at=now,
+        expires_at=now + timedelta(hours=plan["hours"]),
+    )
+    db.add(row)
+    db.add(AppSetting(
+        key=f"manual_pass:{code}",
+        value=json.dumps({"plan": body.plan, "hours": plan["hours"], "label": plan["label"], "note": body.note.strip()}, ensure_ascii=False),
+    ))
+    db.commit()
+    return {
+        "code": code,
+        "plan": body.plan,
+        "label": plan["label"],
+        "hours": plan["hours"],
+        "note": body.note.strip(),
+        "starts_at": row.starts_at.isoformat(),
+        "expires_at": row.expires_at.isoformat(),
+    }
+
+
+@app.get("/api/v1/admin/passes/manual", dependencies=[Depends(require_admin)])
+def admin_list_manual_passes(db: Session = Depends(get_db)):
+    rows = db.scalars(
+        select(SevenDayPass).where(SevenDayPass.source_order_no.like("MANUAL-%")).order_by(SevenDayPass.id.desc()).limit(30)
+    ).all()
+    now = utcnow()
+    items = []
+    for r in rows:
+        meta = _manual_meta(db, r.code)
+        items.append({
+            "code": r.code,
+            "plan": meta.get("plan"),
+            "label": meta.get("label"),
+            "hours": meta.get("hours"),
+            "note": meta.get("note", ""),
+            "starts_at": r.starts_at.isoformat(),
+            "expires_at": r.expires_at.isoformat(),
+            "active": r.expires_at > now,
+        })
+    return {"items": items}
 
 @app.post("/api/v1/lounge/verify-pass")
 def lounge_verify_pass(body: LoungePassVerifyRequest, request: Request, db: Session = Depends(get_db)):

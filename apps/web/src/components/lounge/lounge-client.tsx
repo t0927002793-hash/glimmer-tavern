@@ -99,6 +99,9 @@ const ROLES: RoleSpec[] = [
   },
 ];
 
+const SILENT_WAV =
+  "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAAA";
+
 const PASS_STORAGE_KEY = "glimmer_lounge_pass_code";
 const VISITOR_STORAGE_KEY = "glimmer_visitor_id";
 const WAVE_BARS = [30, 58, 42, 86, 52, 92, 38, 76, 64, 88, 46, 70, 36, 80, 54, 44, 68, 38];
@@ -175,7 +178,10 @@ export function LoungeClient() {
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const callAudioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
   const recognitionRef = useRef<unknown>(null);
+  const [callTextOnly, setCallTextOnly] = useState(false);
+  const [callTapToPlayUrl, setCallTapToPlayUrl] = useState("");
 
   const roleMeta = ROLES.find((r) => r.id === activeRole) ?? ROLES[0];
   const messages = threads[activeRole];
@@ -356,10 +362,7 @@ export function LoungeClient() {
       setThreads((prev) => ({ ...prev, [activeRole]: [...prev[activeRole], replyMsg] }));
 
       if (res.audio_url) {
-        if (callAudioRef.current) callAudioRef.current.pause();
-        const audio = new Audio(res.audio_url);
-        callAudioRef.current = audio;
-        void audio.play().catch(() => {});
+        playCallReply(res.audio_url);
       }
     } catch (reason) {
       if (reason instanceof ApiError && reason.status === 402) {
@@ -373,13 +376,74 @@ export function LoungeClient() {
     }
   }
 
+  /** 在使用者點擊「📞 語音通話」的同一個事件裡同步解鎖 AudioContext 與可重複使用的 <audio>（iOS Safari／Threads／IG／LINE 內建瀏覽器防靜音）。 */
+  function unlockCallAudio() {
+    try {
+      const w = window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext };
+      const Ctor = w.AudioContext || w.webkitAudioContext;
+      if (Ctor) {
+        if (!audioCtxRef.current) audioCtxRef.current = new Ctor();
+        if (audioCtxRef.current.state === "suspended") void audioCtxRef.current.resume().catch(() => {});
+        const buf = audioCtxRef.current.createBuffer(1, 1, 22050);
+        const src = audioCtxRef.current.createBufferSource();
+        src.buffer = buf;
+        src.connect(audioCtxRef.current.destination);
+        src.start(0);
+      }
+    } catch {
+      /* 不支援 Web Audio 時仍以 <audio> 解鎖 */
+    }
+    try {
+      let el = callAudioRef.current;
+      if (!el) {
+        el = new Audio();
+        el.setAttribute("playsinline", "true");
+        (el as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+        el.preload = "auto";
+        callAudioRef.current = el;
+      }
+      el.src = SILENT_WAV;
+      const primed = el;
+      void primed.play().then(() => primed.pause()).catch(() => {});
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function detectMicUnavailable(): boolean {
+    const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
+    const ua = navigator.userAgent || "";
+    const inApp = /Threads|Barcelona|Instagram|Line\/|FBAN|FBAV|MicroMessenger/i.test(ua);
+    return inApp || !(w.SpeechRecognition || w.webkitSpeechRecognition);
+  }
+
+  function openVoiceCall() {
+    unlockCallAudio();
+    setCallTapToPlayUrl("");
+    setCallTextOnly(detectMicUnavailable());
+    setCallOpen(true);
+  }
+
+  function playCallReply(url: string) {
+    const el = callAudioRef.current ?? new Audio();
+    callAudioRef.current = el;
+    el.pause();
+    el.src = url;
+    void el.play().then(
+      () => setCallTapToPlayUrl(""),
+      (err: unknown) => {
+        setCallTapToPlayUrl(url);
+      },
+    );
+  }
+
   function toggleVoiceMic() {
     type SpeechRecCtor = new () => {
       lang: string;
       interimResults: boolean;
       maxAlternatives: number;
       onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-      onerror: (() => void) | null;
+      onerror: ((e?: { error?: string }) => void) | null;
       onend: (() => void) | null;
       start: () => void;
       stop: () => void;
@@ -387,7 +451,7 @@ export function LoungeClient() {
     const w = window as unknown as { SpeechRecognition?: SpeechRecCtor; webkitSpeechRecognition?: SpeechRecCtor };
     const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition;
     if (!Ctor) {
-      setCallCaption("這個瀏覽器尚未開放麥克風語音辨識，直接在下方輸入想說的話，我一樣用聲音回你喔！");
+      setCallTextOnly(true);
       return;
     }
     if (callListening && recognitionRef.current) {
@@ -395,7 +459,7 @@ export function LoungeClient() {
       setCallListening(false);
       return;
     }
-    const rec = new Ctor();
+    const rec = new Ctor() as InstanceType<SpeechRecCtor> & { onerror: ((e?: { error?: string }) => void) | null };
     rec.lang = "zh-TW";
     rec.interimResults = false;
     rec.maxAlternatives = 1;
@@ -406,7 +470,13 @@ export function LoungeClient() {
       setCallListening(false);
       if (transcript.trim()) void sendVoiceCallTurn(transcript);
     };
-    rec.onerror = () => setCallListening(false);
+    rec.onerror = (e?: { error?: string }) => {
+      setCallListening(false);
+      const code = e?.error || "";
+      if (["not-allowed", "service-not-allowed", "audio-capture"].includes(code) || !code) {
+        setCallTextOnly(true);
+      }
+    };
     rec.onend = () => setCallListening(false);
     rec.start();
   }
@@ -466,7 +536,7 @@ export function LoungeClient() {
           </button>
           <button
             type="button"
-            onClick={() => setCallOpen(true)}
+            onClick={openVoiceCall}
             className="btn-primary px-5 py-2 text-sm shadow-[0_0_24px_rgba(224,159,62,0.4)]"
           >
             📞 語音通話
@@ -789,6 +859,27 @@ export function LoungeClient() {
             </button>
           </div>
 
+          {callTextOnly && (
+            <p className="mt-3 w-full max-w-md rounded-xl border border-amber/30 bg-amber/10 px-4 py-2 text-xs leading-relaxed text-amber">
+              若想直接開口講電話，可點右上角「⋯」改以 Safari／Chrome 開啟包廂
+            </p>
+          )}
+
+          {callTapToPlayUrl && (
+            <button
+              type="button"
+              onClick={() => {
+                const el = callAudioRef.current;
+                if (!el) return;
+                el.src = callTapToPlayUrl;
+                void el.play().then(() => setCallTapToPlayUrl(""), () => {});
+              }}
+              className="btn-primary mt-3 px-5 py-2 text-sm"
+            >
+              ▶ 點一下播放{roleMeta.pronoun}的語音回話
+            </button>
+          )}
+
           {/* Breathing Character Avatar */}
           <div className="flex flex-col items-center">
             <div className="relative flex size-36 items-center justify-center">
@@ -848,19 +939,23 @@ export function LoungeClient() {
                 className="field flex-1 text-sm"
                 value={callInput}
                 onChange={(e) => setCallInput(e.target.value)}
-                placeholder="不方便開口？直接打字，我一樣用語音回你…"
+                placeholder={callTextOnly ? "在這裡打字說話，" + roleMeta.pronoun + "會親口用語音回你…" : "不方便開口？直接打字，我一樣用語音回你…"}
                 disabled={callBusy}
               />
               <button
                 type="submit"
                 disabled={callBusy || !callInput.trim()}
-                className="btn-ghost shrink-0 px-4 py-2 text-xs"
+                className={(callTextOnly ? "btn-primary" : "btn-ghost") + " shrink-0 px-4 py-2 text-xs"}
               >
-                傳送
+                {callTextOnly ? "送出・聽語音回話" : "傳送"}
               </button>
             </form>
 
+            {callTextOnly ? (
+              <p className="text-sm font-semibold text-amber">⌨️ 打字說話・聽他／她親口語音回話</p>
+            ) : null}
             <div className="flex items-center justify-center gap-6">
+              {!callTextOnly && (
               <button
                 type="button"
                 onClick={toggleVoiceMic}
@@ -876,6 +971,7 @@ export function LoungeClient() {
                 <span>{callListening ? "聆聽中" : "說話"}</span>
               </button>
 
+              )}
               <button
                 type="button"
                 onClick={() => setCallOpen(false)}
