@@ -5,6 +5,7 @@
 !apps/api/app
 !supabase
 !start-render.sh
+!render-proxy.mjs
 
 **/node_modules
 **/.next
