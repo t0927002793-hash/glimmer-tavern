@@ -15,6 +15,45 @@ type VoiceSample = {
   url: string;
 };
 
+const R3_NATURAL_TW_FEMALE_SAMPLES: VoiceSample[] = [
+  {
+    id: "r3-f-katie-live",
+    code: "🏆 候選 #1（已綁定上線 LIVE）",
+    name: "Katie — 自然日常台灣女生朋友",
+    voiceId: "2Ez8rB0zMaOCQPxh6sZj",
+    model: "eleven_flash_v2_5",
+    stability: "0.58 / style 0.0",
+    durationSec: "約 10 秒",
+    styleTag: "首音延遲 118ms・零夾子音・零公關腔・日常講電話感",
+    note: "ElevenLabs Professional 台灣年輕女聲（casual / conversational），語氣自然放鬆像熟識女生朋友半夜講電話，已直接綁定為線上女聲與首頁 ?v=9 試聽檔。",
+    url: "/audio/voice-lab/natural-tw/cand1_katie_live.mp3",
+  },
+  {
+    id: "r3-f-komin-backup",
+    code: "備選 #2",
+    name: "Komin — 鄰家溫柔台灣年輕女聲",
+    voiceId: "OGk6WAZNOXIP8uyzgUOE",
+    model: "eleven_flash_v2_5",
+    stability: "0.58 / style 0.0",
+    durationSec: "約 8 秒",
+    styleTag: "鄰家自然・微軟溫柔・無做作氣音",
+    note: "自然日常台灣口音年輕女聲（casual / taiwan mandarin），聲線比 Katie 稍微柔一點，不夾嗓、不演戲。",
+    url: "/audio/voice-lab/natural-tw/cand2_komin_backup.mp3",
+  },
+  {
+    id: "r3-f-nydia-backup",
+    code: "備選 #3",
+    name: "Nydia — 清晰知性台灣女生朋友",
+    voiceId: "92woP8p2Xhz1bZO9vExr",
+    model: "eleven_flash_v2_5",
+    stability: "0.58 / style 0.0",
+    durationSec: "約 12 秒",
+    styleTag: "口齒清晰・溫和自然・無大陸兒化音",
+    note: "台灣年輕女聲（taiwan mandarin），吐字乾淨清楚、略帶知性溫暖，適合偏好清楚俐落講話節奏的聽感。",
+    url: "/audio/voice-lab/natural-tw/cand3_nydia_backup.mp3",
+  },
+];
+
 const R2_MALE_SAMPLES: VoiceSample[] = [
   {
     id: "r2-m-ameng-best",
@@ -242,6 +281,14 @@ export function VoiceLabClient() {
           全面切換為 <strong className="text-amber">純深夜電話陪聊台詞</strong>（AMeng s=0.0 零幻覺抽卡精選、Voice Design 3 款錄音室零底噪台灣撒嬌女聲、Shared Katie、v2 + ffmpeg loudnorm -16 LUFS 對照組）。
         </p>
       </div>
+
+      <SampleGrid
+        title="🎙️ 自然台灣女生朋友 3 款精選（eleven_flash_v2_5・零夾子音）"
+        subtitle="以完全相同的真實台灣朋友講電話台詞合成（stability 0.58, style 0.0），#1 Katie 已直接綁定上線，#2 Komin 與 #3 Nydia 供隨時試聽切換。"
+        samples={R3_NATURAL_TW_FEMALE_SAMPLES}
+        activeId={activeId}
+        onToggle={togglePlay}
+      />
 
       <SampleGrid
         title="🥃 Round 2 男閨密組：AMeng 零幻覺抽卡精選 vs Akun（3 支）"

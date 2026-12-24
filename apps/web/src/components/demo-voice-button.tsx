@@ -12,7 +12,7 @@ export function DemoVoiceButton({ className = "", compact = false }: Props) {
   const [playing, setPlaying] = useState(false);
 
   useEffect(() => {
-    const audio = new Audio("/audio/demo-voice-tip.mp3");
+    const audio = new Audio("/audio/demo-voice-tip.mp3?v=9");
     audio.preload = "none";
     const onEnded = () => setPlaying(false);
     const onPause = () => setPlaying(false);

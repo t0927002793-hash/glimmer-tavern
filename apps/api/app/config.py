@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     voice_id_crush: str = "2Ez8rB0zMaOCQPxh6sZj"
     elevenlabs_model_id: str = "eleven_v3"
     elevenlabs_voice_call_model_id: str = "eleven_flash_v2_5"
-    voice_call_llm_models: str = "gemini-2.5-flash-lite,gemini-flash-lite-latest,gemini-3.1-flash-lite,gemini-flash-latest"
+    voice_call_llm_models: str = "gemini-flash-lite-latest,gemini-2.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-latest"
     elevenlabs_timeout_seconds: float = 45.0
     edge_tts_voice: str = "zh-TW-HsiaoChenNeural"
     openai_tts_model: str = "tts-1"
