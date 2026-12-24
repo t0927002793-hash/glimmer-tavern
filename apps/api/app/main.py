@@ -14,8 +14,9 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
-from fastapi.responses import FileResponse, RedirectResponse
+import base64
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
@@ -83,6 +84,19 @@ NEWEBPAY_PENDING_MESSAGE = (
     "本站採用藍新金流（NewebPay）第三方安全支付（信用卡／ATM 虛擬帳號／超商代碼），金流通道開通作業中"
 )
 _tts_lock = threading.Lock()
+_tts_stream_tokens: dict[str, tuple[float, str, str, str]] = {}
+_tts_stream_lock = threading.Lock()
+
+
+def _issue_tts_stream_token(script: str, voice_id: str, model_id: str) -> str:
+    tok = secrets.token_urlsafe(18)
+    now = time.monotonic()
+    with _tts_stream_lock:
+        expired = [k for k, v in _tts_stream_tokens.items() if now - v[0] > 120.0]
+        for k in expired:
+            _tts_stream_tokens.pop(k, None)
+        _tts_stream_tokens[tok] = (now, script, voice_id, model_id)
+    return tok
 
 
 # --- 生命週期 -------------------------------------------------------------
@@ -1413,13 +1427,31 @@ def lounge_chat_endpoint(
     try:
         try:
             inspect.signature(ai.lounge_chat).bind(
-                body.role, message, history_payload, body.target_sample.strip(), memory_context=mem_ctx
+                body.role,
+                message,
+                history_payload,
+                body.target_sample.strip(),
+                memory_context=mem_ctx,
+                voice_call=body.voice_call,
             )
             reply = ai.lounge_chat(
-                body.role, message, history_payload, body.target_sample.strip(), memory_context=mem_ctx
+                body.role,
+                message,
+                history_payload,
+                body.target_sample.strip(),
+                memory_context=mem_ctx,
+                voice_call=body.voice_call,
             )
         except (ValueError, TypeError):
-            reply = ai.lounge_chat(body.role, message, history_payload, body.target_sample.strip())
+            try:
+                inspect.signature(ai.lounge_chat).bind(
+                    body.role, message, history_payload, body.target_sample.strip(), memory_context=mem_ctx
+                )
+                reply = ai.lounge_chat(
+                    body.role, message, history_payload, body.target_sample.strip(), memory_context=mem_ctx
+                )
+            except (ValueError, TypeError):
+                reply = ai.lounge_chat(body.role, message, history_payload, body.target_sample.strip())
     except Exception:
         if quota_key is not None:
             refund_ip_daily_quota(db, *quota_key)
@@ -1472,7 +1504,20 @@ def lounge_chat_endpoint(
             cache_voice = ai._resolve_elevenlabs_voice_id(voice=voice, gender=role_gender)
         _, cache_file = elevenlabs_quota.lounge_cache_path(cache_voice, settings.elevenlabs_model_id, short_script)
         try:
-            if cache_file.is_file() and cache_file.stat().st_size > 0:
+            if body.voice_call and not voice_call_force_preset:
+                throttled, throttle_reason = elevenlabs_quota.should_throttle_lounge_tts(
+                    visitor_key=visitor_key, non_blocking=True
+                )
+                if throttled:
+                    log.info("語音通話切換預錄百搭彩蛋（reason=%s, role=%s）", throttle_reason, body.role)
+                    audio_url = elevenlabs_quota.pick_lounge_preset(body.role, seed_text=f"{visitor_key}:{short_script}")
+                else:
+                    call_model = settings.elevenlabs_voice_call_model_id or "eleven_flash_v2_5"
+                    tok = _issue_tts_stream_token(short_script, cache_voice, call_model)
+                    if not unlocked_by_pass:
+                        elevenlabs_quota.increment_daily_free_lounge_tts_count()
+                    audio_url = f"/api/v1/lounge/tts-stream?token={tok}"
+            elif cache_file.is_file() and cache_file.stat().st_size > 0:
                 path = AUDIO_DIR / f"lounge-{clip_id}.mp3"
                 tmp = path.with_suffix(".part")
                 tmp.write_bytes(cache_file.read_bytes())
@@ -1715,3 +1760,508 @@ def admin_waitlist_export_csv(db: Session = Depends(get_db)):
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.get("/api/v1/lounge/tts-stream")
+async def lounge_tts_stream(token: str):
+    """低延遲 HTTP 音訊串流端點（ElevenLabs Flash v2.5 stream，收到首塊立刻送往手機播放）。"""
+    with _tts_stream_lock:
+        entry = _tts_stream_tokens.pop(token, None)
+    if entry is None:
+        raise HTTPException(404, "語音串流連結已失效或已使用")
+    created_at, script, voice_id, model_id = entry
+    if time.monotonic() - created_at > 120.0:
+        raise HTTPException(403, "語音串流連結已逾時")
+    return StreamingResponse(
+        ai.elevenlabs_tts_stream_http(script, voice_id=voice_id, model_id=model_id),
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/v1/lounge/filler/{role}/{idx}")
+def lounge_filler_clip(role: Literal["bartender", "listener", "crush_sim"], idx: int):
+    """0.3~0.5 秒自然過渡墊詞語音（與線上鎖定女聲／男聲同一 Voice ID，合成一次後永久磁碟快取）。"""
+    phrases = ai.CALL_FILLER_PHRASES.get(role) or ai.CALL_FILLER_PHRASES["listener"]
+    if idx < 0 or idx >= len(phrases):
+        raise HTTPException(404, "無此墊詞編號")
+    spec = ai.LOUNGE_ROLES[role]
+    voice_id = ai._resolve_elevenlabs_voice_id(voice=spec["voice"], gender=spec.get("gender"), role=role)
+    filler_dir = AUDIO_DIR / "fillers"
+    filler_dir.mkdir(parents=True, exist_ok=True)
+    clip_path = filler_dir / f"{voice_id}_{idx}.mp3"
+    if not (clip_path.is_file() and clip_path.stat().st_size > 0):
+        with _tts_lock:
+            if not (clip_path.is_file() and clip_path.stat().st_size > 0):
+                model_id = settings.elevenlabs_voice_call_model_id or "eleven_flash_v2_5"
+                audio_bytes = ai.synthesize_speech(
+                    phrases[idx],
+                    voice=spec["voice"],
+                    gender=spec.get("gender"),
+                    role=role,
+                    model_id=model_id,
+                )
+                tmp = clip_path.with_suffix(".part")
+                tmp.write_bytes(audio_bytes)
+                tmp.replace(clip_path)
+    return FileResponse(
+        clip_path,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+def _ws_client_ip(ws: WebSocket) -> str:
+    xff = ws.headers.get("x-forwarded-for", "")
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    return (ws.client.host if ws.client else None) or "127.0.0.1"
+
+
+def _ws_precheck_turn(
+    *,
+    ip: str,
+    role: str,
+    pass_code: str,
+    visitor_id: str,
+    history: list[dict[str, str]],
+) -> dict:
+    db = SessionLocal()
+    try:
+        unlocked_by_pass = False
+        msg_index = len([t for t in history if t.get("role") == "user"]) + 1
+        pcode = ""
+        remaining_free: int | None = None
+        if pass_code.strip():
+            verify_active_pass(db, pass_code)
+            unlocked_by_pass = True
+            pcode = pass_code.strip().upper()[:40]
+        else:
+            limit = settings.lounge_free_messages_per_ip_per_day
+            paywall_detail = {
+                "message": f"今日 {limit} 句免費試聊已用完，升級 NT$599 七日數位陪伴通行證即可無限暢聊微醺包廂！",
+                "paywall_required": True,
+                "free_limit": limit,
+                "used_count": limit,
+            }
+            _, _, msg_index = consume_ip_daily_quota(
+                db, "lounge", ip, limit, status_code=402, detail=paywall_detail
+            )
+            remaining_free = max(0, limit - msg_index)
+
+        voice_call_allowed = True
+        voice_quota_exhausted = False
+        if unlocked_by_pass:
+            paid_used = get_ip_daily_count(db, "lounge_call_paid", ip)
+            if paid_used < 30:
+                consume_ip_daily_quota(db, "lounge_call_paid", ip, 30, status_code=429, detail="今日語音通話次數已達上限")
+            if pcode:
+                stats = _pass_stats(db, pcode)
+                if _today_voice_turns(stats) >= PASS_VOICE_DAILY_LIMIT:
+                    voice_quota_exhausted = True
+                    voice_call_allowed = False
+        else:
+            free_call_detail = {
+                "message": "免費語音通話體驗已達 2 句上限，升級 NT$599 七日數位陪伴通行證即可每日暢享深夜語音電話！",
+                "paywall_required": True,
+                "free_limit": 2,
+                "used_count": 2,
+            }
+            consume_ip_daily_quota(db, "lounge_call_free", ip, 2, status_code=402, detail=free_call_detail)
+
+        vid = visitor_id.strip()[:80]
+        mem = (
+            memory_engine.get_or_create_memory(db, visitor_id=vid or pcode, role=role, pass_code=pcode)
+            if (vid or pcode)
+            else None
+        )
+        mem_ctx = memory_engine.format_memory_for_prompt(mem) if mem is not None else ""
+        return {
+            "unlocked_by_pass": unlocked_by_pass,
+            "pcode": pcode,
+            "vid": vid,
+            "msg_index": msg_index,
+            "remaining_free": remaining_free,
+            "voice_call_allowed": voice_call_allowed,
+            "voice_quota_exhausted": voice_quota_exhausted,
+            "mem_ctx": mem_ctx,
+        }
+    finally:
+        db.close()
+
+
+def _ws_post_turn_bg(
+    *,
+    role: str,
+    pcode: str,
+    vid: str,
+    unlocked_by_pass: bool,
+    voice_call_allowed: bool,
+    msg_index: int,
+    history: list[dict[str, str]],
+    message: str,
+    reply: str,
+) -> tuple[bool, str, dict | None]:
+    db = SessionLocal()
+    try:
+        if unlocked_by_pass and pcode:
+            try:
+                stats = _pass_stats(db, pcode)
+                today = _taipei_today()
+                used = _today_voice_turns(stats) + (1 if voice_call_allowed else 0)
+                role_counts = dict(stats.get("role_counts") or {})
+                role_counts[role] = int(role_counts.get(role, 0)) + 1
+                stats.update({
+                    "last_active_at": utcnow().isoformat(),
+                    "role_counts": role_counts,
+                    "total_voice_call_turns": int(stats.get("total_voice_call_turns", 0)) + 1,
+                    "voice_date": today,
+                    "today_voice_turns": used,
+                    "warmth_degree": _lounge_warmth(msg_index),
+                })
+                _save_pass_stats(db, pcode, stats)
+                db.commit()
+            except Exception:
+                db.rollback()
+                log.warning("WS 通行碼統計寫入失敗", exc_info=True)
+
+        memory_updated = False
+        memory_teaser = ""
+        memory_snapshot = None
+        if vid or pcode:
+            mem = memory_engine.get_or_create_memory(db, visitor_id=vid or pcode, role=role, pass_code=pcode)
+            memory_updated, memory_teaser = memory_engine.quick_memory_hint(db, mem, message, msg_index)
+            memory_snapshot = memory_engine.serialize_memory(mem, role)
+        return memory_updated, memory_teaser, memory_snapshot
+    finally:
+        db.close()
+
+
+@app.websocket("/api/v1/lounge/ws-call")
+async def lounge_ws_call(ws: WebSocket):
+    """
+    全雙工即時語音通話 WebSocket：
+    Frontend <-> FastAPI WS <-> ElevenLabs Flash v2.5 WS (pcm_24000)
+    支援預熱連線、4~6 字首包即送 TTS、<0.1s Barge-in cancel 與 100% 背景記憶萃取。
+    """
+    await ws.accept()
+    ip = _ws_client_ip(ws)
+    active_task: asyncio.Task | None = None
+    active_cancel: asyncio.Event | None = None
+
+    async def _cancel_active() -> None:
+        nonlocal active_task, active_cancel
+        if active_cancel is not None:
+            active_cancel.set()
+        if active_task is not None and not active_task.done():
+            active_task.cancel()
+            try:
+                await active_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        active_task = None
+        active_cancel = None
+
+    async def _run_turn(turn_id: str, payload: dict, cancel_ev: asyncio.Event) -> None:
+        role = str(payload.get("role") or "listener")
+        if role not in ai.LOUNGE_ROLES:
+            await ws.send_json({"type": "error", "turn_id": turn_id, "status": 400, "message": "不支援的駐店角色"})
+            return
+        message = str(payload.get("message") or "").strip()[:500]
+        if not message:
+            await ws.send_json({"type": "error", "turn_id": turn_id, "status": 400, "message": "請輸入想說的話"})
+            return
+        raw_history = payload.get("history") or []
+        history = [
+            {"role": str(t.get("role", "")), "content": str(t.get("content", ""))}
+            for t in raw_history[-10:]
+            if isinstance(t, dict)
+        ]
+        pass_code = str(payload.get("pass_code") or "")
+        visitor_id = str(payload.get("visitor_id") or "")
+        target_sample = str(payload.get("target_sample") or "").strip()
+
+        try:
+            ctx = await asyncio.to_thread(
+                _ws_precheck_turn,
+                ip=ip,
+                role=role,
+                pass_code=pass_code,
+                visitor_id=visitor_id,
+                history=history,
+            )
+        except HTTPException as exc:
+            detail = exc.detail
+            msg = detail.get("message") if isinstance(detail, dict) else str(detail)
+            await ws.send_json({
+                "type": "error",
+                "turn_id": turn_id,
+                "status": exc.status_code,
+                "paywall_required": exc.status_code == 402,
+                "message": msg,
+            })
+            return
+
+        role_spec = ai.LOUNGE_ROLES[role]
+        voice_id = ai._resolve_elevenlabs_voice_id(
+            voice=role_spec["voice"], gender=role_spec.get("gender"), role=role
+        )
+        throttled, _ = elevenlabs_quota.should_throttle_lounge_tts(visitor_key=ip, non_blocking=True)
+        can_stream_audio = ctx["voice_call_allowed"] and not throttled
+
+        async def _send_text(delta: str) -> None:
+            if not cancel_ev.is_set():
+                await ws.send_json({"type": "text_delta", "turn_id": turn_id, "delta": delta})
+
+        async def _send_audio(b64_pcm: str) -> None:
+            if not cancel_ev.is_set():
+                await ws.send_json({
+                    "type": "audio_chunk",
+                    "turn_id": turn_id,
+                    "audio": b64_pcm,
+                    "sample_rate": 24000,
+                })
+
+        try:
+            if can_stream_audio:
+                reply, llm_ms, ttfa_ms = await ai.stream_llm_to_elevenlabs_ws(
+                    role=role,
+                    message=message,
+                    history=history,
+                    target_sample=target_sample,
+                    memory_context=ctx["mem_ctx"],
+                    voice_id=voice_id,
+                    cancel_event=cancel_ev,
+                    on_text_delta=_send_text,
+                    on_audio_chunk=_send_audio,
+                )
+            else:
+                parts: list[str] = []
+                t0 = time.perf_counter()
+                llm_ms = None
+                async for delta in ai.lounge_chat_stream(
+                    role, message, history, target_sample=target_sample, memory_context=ctx["mem_ctx"], voice_call=True
+                ):
+                    if cancel_ev.is_set():
+                        return
+                    if llm_ms is None:
+                        llm_ms = round((time.perf_counter() - t0) * 1000)
+                    parts.append(delta)
+                    await _send_text(delta)
+                reply = "".join(parts).strip()
+                ttfa_ms = None
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            log.warning("WS 語音回合失敗：%s", type(exc).__name__)
+            if not cancel_ev.is_set():
+                await ws.send_json({
+                    "type": "error",
+                    "turn_id": turn_id,
+                    "status": 502,
+                    "message": "通話連線稍微分神了，再講一次試試看",
+                })
+            return
+
+        if cancel_ev.is_set():
+            return
+
+        # 先立刻通知前端回合完成（0ms 等待 DB 記憶萃取）
+        await ws.send_json({
+            "type": "turn_done",
+            "turn_id": turn_id,
+            "reply": reply,
+            "llm_first_token_ms": llm_ms,
+            "ttfa_ms": ttfa_ms,
+            "remaining_free": ctx["remaining_free"],
+            "voice_quota_exhausted": ctx["voice_quota_exhausted"],
+            "voice_quota_notice": PASS_VOICE_QUOTA_NOTICE if ctx["voice_quota_exhausted"] else "",
+            "preset_audio_url": (
+                elevenlabs_quota.pick_lounge_preset(role, seed_text=f"{ip}:{reply}")
+                if (ctx["voice_call_allowed"] and throttled)
+                else None
+            ),
+        })
+
+        # 100% 背景非同步更新統計與記憶萃取
+        async def _bg_memory() -> None:
+            try:
+                mem_upd, mem_teaser, mem_snap = await asyncio.to_thread(
+                    _ws_post_turn_bg,
+                    role=role,
+                    pcode=ctx["pcode"],
+                    vid=ctx["vid"],
+                    unlocked_by_pass=ctx["unlocked_by_pass"],
+                    voice_call_allowed=ctx["voice_call_allowed"],
+                    msg_index=ctx["msg_index"],
+                    history=history,
+                    message=message,
+                    reply=reply,
+                )
+                if mem_upd and mem_snap:
+                    try:
+                        await ws.send_json({
+                            "type": "memory_update",
+                            "memory_updated": mem_upd,
+                            "memory_teaser": mem_teaser,
+                            "memory_snapshot": mem_snap,
+                        })
+                    except Exception:
+                        pass
+                if (ctx["vid"] or ctx["pcode"]) and (
+                    ctx["msg_index"] in (3, 5)
+                    or (ctx["msg_index"] >= 3 and ctx["msg_index"] % 3 == 0)
+                    or mem_upd
+                ):
+                    await asyncio.to_thread(
+                        memory_engine.extract_and_merge_memory_sync,
+                        ctx["vid"] or ctx["pcode"],
+                        role,
+                        ctx["pcode"],
+                        history,
+                        message,
+                        reply,
+                    )
+            except Exception:
+                log.warning("WS 背景記憶更新略過", exc_info=True)
+
+        asyncio.create_task(_bg_memory())
+
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                data = json.loads(raw)
+            except Exception:
+                continue
+            msg_type = data.get("type")
+            if msg_type == "ping":
+                await ws.send_json({"type": "pong"})
+            elif msg_type == "cancel":
+                await _cancel_active()
+                await ws.send_json({"type": "cancelled"})
+            elif msg_type == "turn":
+                await _cancel_active()
+                turn_id = str(data.get("turn_id") or secrets.token_hex(6))
+                active_cancel = asyncio.Event()
+                active_task = asyncio.create_task(_run_turn(turn_id, data, active_cancel))
+    except WebSocketDisconnect:
+        await _cancel_active()
+    except Exception:
+        await _cancel_active()
+
+
+class AdminVoiceAuditionRequest(BaseModel):
+    action: Literal["list_voices", "search_shared", "add_shared", "synthesize"]
+    voice_id: str = ""
+    public_owner_id: str = ""
+    name: str = ""
+    text: str = ""
+    model_id: str = "eleven_flash_v2_5"
+    accent: str = "taiwanese"
+    search: str = ""
+    use_cases: str = ""
+
+
+@app.post("/api/v1/admin/voice-audition", dependencies=[Depends(require_admin)])
+def admin_voice_audition(body: AdminVoiceAuditionRequest):
+    """管理員專用 ElevenLabs 音色篩選與試聽合成工具（絕不回傳 API 金鑰）。"""
+    api_key = settings.elevenlabs_api_key.strip()
+    if not api_key:
+        raise HTTPException(503, "ELEVENLABS_API_KEY 尚未設定")
+    hc = ai._get_el_http_client()
+    headers = {"xi-api-key": api_key}
+
+    if body.action == "list_voices":
+        sub = hc.get("https://api.elevenlabs.io/v1/user/subscription", headers=headers).json()
+        vs = hc.get("https://api.elevenlabs.io/v1/voices", headers=headers).json().get("voices", [])
+        return {
+            "tier": sub.get("tier"),
+            "character_count": sub.get("character_count"),
+            "character_limit": sub.get("character_limit"),
+            "voice_slots_used": sub.get("voice_slots_used"),
+            "voice_limit": sub.get("voice_limit"),
+            "voices": [
+                {
+                    "voice_id": v.get("voice_id"),
+                    "name": v.get("name"),
+                    "category": v.get("category"),
+                    "labels": v.get("labels"),
+                }
+                for v in vs
+                if v.get("category") != "premade"
+            ],
+        }
+
+    if body.action == "search_shared":
+        params: dict[str, object] = {"language": "zh", "gender": "female", "page_size": 30}
+        if body.accent:
+            params["accent"] = body.accent
+        if body.search:
+            params["search"] = body.search
+        if body.use_cases:
+            params["use_cases"] = body.use_cases
+        r = hc.get("https://api.elevenlabs.io/v1/shared-voices", headers=headers, params=params)
+        data = r.json()
+        return {
+            "status": r.status_code,
+            "voices": [
+                {
+                    "voice_id": v.get("voice_id"),
+                    "public_owner_id": v.get("public_owner_id"),
+                    "name": v.get("name"),
+                    "accent": v.get("accent"),
+                    "age": v.get("age"),
+                    "use_case": v.get("use_case"),
+                    "description": (v.get("description") or "")[:160],
+                }
+                for v in data.get("voices", [])
+            ],
+        }
+
+    if body.action == "add_shared":
+        if not body.public_owner_id or not body.voice_id:
+            raise HTTPException(400, "缺少 public_owner_id 或 voice_id")
+        r = hc.post(
+            f"https://api.elevenlabs.io/v1/voices/add/{body.public_owner_id}/{body.voice_id}",
+            headers={**headers, "Content-Type": "application/json"},
+            json={"new_name": body.name or body.voice_id},
+        )
+        return {"status": r.status_code, "body": r.json() if r.content else {}}
+
+    if body.action == "synthesize":
+        if not body.voice_id or not body.text.strip():
+            raise HTTPException(400, "缺少 voice_id 或 text")
+        t0 = time.perf_counter()
+        url = (
+            f"https://api.elevenlabs.io/v1/text-to-speech/{body.voice_id}/stream"
+            f"?optimize_streaming_latency=4&output_format=mp3_44100_128"
+        )
+        payload = {
+            "text": body.text.strip(),
+            "model_id": body.model_id,
+            "voice_settings": ai._voice_call_tts_settings(body.model_id),
+        }
+        chunks: list[bytes] = []
+        ttfb_ms = None
+        with hc.stream("POST", url, headers={**headers, "Accept": "audio/mpeg"}, json=payload) as resp:
+            if resp.status_code >= 400:
+                raise HTTPException(502, f"ElevenLabs HTTP {resp.status_code}: {resp.read().decode('utf-8', 'ignore')[:200]}")
+            for ch in resp.iter_bytes(chunk_size=4096):
+                if ch:
+                    if ttfb_ms is None:
+                        ttfb_ms = round((time.perf_counter() - t0) * 1000)
+                    chunks.append(ch)
+        total_ms = round((time.perf_counter() - t0) * 1000)
+        raw_mp3 = b"".join(chunks)
+        return {
+            "voice_id": body.voice_id,
+            "model_id": body.model_id,
+            "ttfb_ms": ttfb_ms,
+            "total_ms": total_ms,
+            "bytes": len(raw_mp3),
+            "mp3_base64": base64.b64encode(raw_mp3).decode("ascii"),
+        }
+    raise HTTPException(400, "不支援的 action")

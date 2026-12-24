@@ -18,7 +18,7 @@ from .config import DATA_DIR, settings
 log = logging.getLogger("glimmer.elevenlabs_quota")
 
 TAIPEI = ZoneInfo("Asia/Taipei")
-QUOTA_CACHE_TTL_SECONDS = 60.0
+QUOTA_CACHE_TTL_SECONDS = 300.0
 ALERT_YELLOW_THRESHOLD = 8000
 ALERT_RED_THRESHOLD = 3000
 LOUNGE_THROTTLE_REMAINING_THRESHOLD = 15000
@@ -240,7 +240,7 @@ def pick_lounge_preset(role: str, seed_text: str = "") -> str:
     return options[idx]
 
 
-def should_throttle_lounge_tts(visitor_key: str | None = None) -> tuple[bool, str]:
+def should_throttle_lounge_tts(visitor_key: str | None = None, non_blocking: bool = False) -> tuple[bool, str]:
     """判斷包廂第 3 句是否應切換 0 點數預錄彩蛋。"""
     daily_count = get_daily_free_lounge_tts_count()
     if daily_count >= LOUNGE_THROTTLE_DAILY_LIMIT:

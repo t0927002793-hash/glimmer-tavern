@@ -47,9 +47,11 @@ class Settings(BaseSettings):
     tts_provider: str = "elevenlabs"
     elevenlabs_api_key: str = ""
     voice_id_male: str = "6nHtrY0bdH4FDasnUelr"
-    voice_id_female: str = "A7jQkPlhuBmICJdzXxve"
-    voice_id_crush: str = "lkoPgQe7d4IX1fJLnFON"
+    voice_id_female: str = "2Ez8rB0zMaOCQPxh6sZj"
+    voice_id_crush: str = "2Ez8rB0zMaOCQPxh6sZj"
     elevenlabs_model_id: str = "eleven_v3"
+    elevenlabs_voice_call_model_id: str = "eleven_flash_v2_5"
+    voice_call_llm_models: str = "gemini-2.5-flash-lite,gemini-flash-lite-latest,gemini-3.1-flash-lite,gemini-flash-latest"
     elevenlabs_timeout_seconds: float = 45.0
     edge_tts_voice: str = "zh-TW-HsiaoChenNeural"
     openai_tts_model: str = "tts-1"
@@ -113,6 +115,16 @@ class Settings(BaseSettings):
     @property
     def model_chain(self) -> list[str]:
         raw = [self.openai_vision_model, *self.openai_fallback_models.split(",")]
+        seen: list[str] = []
+        for item in raw:
+            name = item.strip()
+            if name and name not in seen:
+                seen.append(name)
+        return seen or ["gemini-flash-lite-latest"]
+
+    @property
+    def voice_call_model_chain(self) -> list[str]:
+        raw = [*self.voice_call_llm_models.split(","), *self.model_chain]
         seen: list[str] = []
         for item in raw:
             name = item.strip()

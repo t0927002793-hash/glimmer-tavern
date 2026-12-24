@@ -24,7 +24,7 @@ RUN pip install --no-cache-dir -r apps/api/requirements.txt && node --version
 
 COPY apps/api/app apps/api/app
 COPY supabase supabase
-COPY start-render.sh ./
+COPY start-render.sh render-proxy.mjs ./
 COPY --from=web /build/.next/standalone apps/web
 COPY --from=web /build/.next/static apps/web/.next/static
 COPY --from=web /build/public apps/web/public

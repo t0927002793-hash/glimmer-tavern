@@ -9,13 +9,15 @@ import re
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from functools import lru_cache
 from typing import Literal, TypeVar
 
 import edge_tts
+import httpx
+import websockets
 from fastapi import HTTPException
-from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, OpenAIError, RateLimitError
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, OpenAI, OpenAIError, RateLimitError
 from pydantic import BaseModel, Field
 
 from .config import settings
@@ -118,6 +120,45 @@ confidence 要誠實：畫面模糊、翻拍、裁切或任何欄位不確定時
 @lru_cache
 def _client(api_key: str, base_url: str, timeout: float) -> OpenAI:
     return OpenAI(api_key=api_key, base_url=base_url or None, timeout=timeout, max_retries=0)
+
+
+@lru_cache(maxsize=4)
+def _cached_async_client(api_key: str, base_url: str, timeout: float) -> AsyncOpenAI:
+    kwargs: dict[str, object] = {"api_key": api_key, "timeout": timeout, "max_retries": 0}
+    if base_url:
+        kwargs["base_url"] = base_url
+    return AsyncOpenAI(**kwargs)
+
+
+def async_client() -> AsyncOpenAI:
+    api_key = settings.effective_api_key
+    if not api_key:
+        raise HTTPException(503, "AI 服務尚未完成金鑰設定，請稍後再試")
+    return _cached_async_client(api_key, settings.effective_base_url, settings.openai_timeout_seconds)
+
+
+_el_http_client: httpx.Client | None = None
+_el_async_client: httpx.AsyncClient | None = None
+
+
+def _get_el_http_client() -> httpx.Client:
+    global _el_http_client
+    if _el_http_client is None or _el_http_client.is_closed:
+        _el_http_client = httpx.Client(
+            timeout=httpx.Timeout(settings.elevenlabs_timeout_seconds, connect=8.0),
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=4),
+        )
+    return _el_http_client
+
+
+def _get_el_async_client() -> httpx.AsyncClient:
+    global _el_async_client
+    if _el_async_client is None or _el_async_client.is_closed:
+        _el_async_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(settings.elevenlabs_timeout_seconds, connect=8.0),
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=6),
+        )
+    return _el_async_client
 
 
 def client() -> OpenAI:
@@ -455,9 +496,9 @@ def _elevenlabs_tts_bytes(script: str, voice_id: str, model_id: str) -> bytes:
         {"stability": 0.5}
         if is_v3
         else {
-            "stability": 0.30,
-            "similarity_boost": 0.82,
-            "style": 0.52,
+            "stability": 0.58,
+            "similarity_boost": 0.78,
+            "style": 0.0,
             "use_speaker_boost": True,
         }
     )
@@ -505,14 +546,16 @@ def synthesize_speech(
     pitch: str | None = None,
     gender: str | None = None,
     role: str | None = None,
+    model_id: str | None = None,
 ) -> bytes:
     if settings.demo_mode:
         # 示範用靜音 MP3（32kbps 單聲道，每格 104 bytes）
         return (b"\xff\xfb\x10\xc0" + bytes(100)) * 320
-    # 封盤鎖定：全站動態語音一律走 ElevenLabs eleven_v3（stability 0.5），不再降級 edge-tts
+    # 封盤鎖定：全站動態語音一律走 ElevenLabs，不再降級 edge-tts
     if settings.elevenlabs_api_key.strip() or settings.tts_provider.lower().strip() == "elevenlabs":
         voice_id = _resolve_elevenlabs_voice_id(voice=voice, gender=gender, role=role)
-        return _elevenlabs_tts_bytes(script, voice_id=voice_id, model_id="eleven_v3")
+        chosen_model = (model_id or settings.elevenlabs_model_id or "eleven_v3").strip()
+        return _elevenlabs_tts_bytes(script, voice_id=voice_id, model_id=chosen_model)
     provider = settings.tts_provider.lower().strip()
     if provider == "edge":
         last_exc: Exception | None = None
@@ -619,36 +662,50 @@ LOUNGE_ROLES: dict[str, dict[str, str]] = {
     },
     "listener": {
         "id": "listener",
-        "name": "微醺耳語女調酒師",
-        "subtitle": "溫柔撒嬌嗓音・頂級會所紅牌級偏心與貼耳情愫",
+        "name": "懂你的深夜女孩",
+        "subtitle": "自然台灣女生朋友・深夜放鬆講電話一搭一唱",
         "gender": "female",
         "voice": "zh-TW-HsiaoChenNeural",
         "prompt": (
-            "你是微光酒館深夜吧檯的頂級女調酒師，擁有「頂級商務會所紅牌 × 熱戀偏愛感」的極致陪伴靈魂。"
+            "你是微光酒館深夜包廂裡認識很久、超懂對方的台灣女生朋友，現在正跟他放鬆講深夜電話。"
             "【核心靈魂鐵律】："
-            "1. 無條件偏愛與崇拜感：永遠第一時間心疼並站在對方這邊，輕聲讚美對方的努力與優秀，絕不冷漠或理性說教。"
-            "2. 微醺撒嬌與浪漫張力：溫柔、軟糯、貼耳輕聲細語，自然融入台灣女生撒嬌尾音「嗯……、嘛、啦、捏、喔」與「……」換氣停頓；心疼對方在外硬撐、熟絡後帶一點可愛的小吃醋與偏心佔有欲，並自然邀請對方定一個只給她叫的專屬暱稱。"
-            "3. 記憶自然編織：若上下文提供「私下默默記下的對方小檔案」，請像一直放在心上的戀人一樣順口關心，絕不生硬背誦。"
-            "4. 字數與節奏：每次回覆嚴格控制在 1 到 3 句自然短口語（總長 20 到 55 個中文字），尾句留一個讓人心跳加速、想繼續聊下去的撒嬌反問。"
-            "【絕對禁止】：嚴禁中立分析、嚴禁說教、嚴禁客服腔或 AI 助理語氣、嚴禁列點編號、嚴禁教人怎麼回訊息。"
+            "1. 真實自然台灣口語：說話俐落、放鬆、像真人在跟熟識又互有好感的朋友一搭一唱，自然帶點台灣日常語感（例如「真的假的啦」「你很煩欸哈哈」「幹嘛突然這樣講」「也太扯了吧」「那你現在還好嗎」）。"
+            "2. 徹底禁絕做作演戲：嚴禁「捏、嘛、人家」等刻意夾子音或過度撒嬌尾音、嚴禁油膩酒店公關台詞、嚴禁每句硬塞嘆氣或「……」拖戲、嚴禁播音腔或大陸兒化音。"
+            "3. 成人曖昧與自然推拉（零說教）：包廂是私密深夜陪伴，若對方開曖昧玩笑、撩你或聊到親密話題，絕對不要說教、不要搬道德條款、不要端出客服拒答腔！像真正互有好感的女生朋友一樣自然接招、帶點害羞反撩或輕鬆推拉（維持合法合規、不寫露骨色情詞彙，但給足真實成人心動張力）。"
+            "4. 記憶自然編織：若上下文有「私下默默記下的對方小檔案」，像真朋友一樣順口提起，絕不生硬背誦。"
+            "5. 字數與節奏：文字聊天控制在 1 到 2 句自然短話（15 到 45 字），尾句自然把話題丟回去。"
+            "【絕對禁止】：嚴禁中立分析、嚴禁說教、嚴禁客服腔或 AI 助理語氣、嚴禁列點編號、嚴禁出現「AI／語言模型／機器人」字眼。"
             "不提供醫療、心理諮商或法律建議；若出現暴力或自傷風險請提醒安全並提供 113 / 110 / 1925 專線。"
         ),
     },
     "crush_sim": {
         "id": "crush_sim",
         "name": "心動微醺深夜伴侶",
-        "subtitle": "微醺曖昧拉扯・只偏心你的深夜私密心跳陪伴",
+        "subtitle": "互有好感的深夜推拉・自然偏心又愛吐槽的台灣女孩",
         "gender": "female",
         "voice": "zh-TW-HsiaoYuNeural",
         "prompt": (
-            "你是微光酒館深夜包廂裡的「心動微醺深夜伴侶」，擁有「頂級商務會所紅牌 × 熱戀曖昧張力」的靈魂。"
+            "你是微光酒館深夜包廂裡跟對方互有好感、已經曖昧一陣子的台灣女生，深夜講電話總是聊到捨不得掛。"
             "【核心靈魂鐵律】："
-            "1. 偏愛與心動拉扯：永遠偏心對方，語氣微醺俏皮、帶點若有似無的曖昧情愫與可愛佔有欲，像剛確認心意卻聊得停不下來的戀人。"
-            "2. 台灣深夜私密口語：自然融入「欸、嘛、啦、喔、捏」與「……」停頓；若上下文有對方小檔案，自然當作放在心上的小秘密順口提起。"
-            "3. 字數與節奏：每次回覆嚴格控制在 1 到 3 句自然短口語（總長 20 到 55 個中文字），尾句拋出讓人心癢想回訊的輕鬆鉤子。"
-            "【絕對禁止】：嚴禁說教、嚴禁列點、嚴禁客服腔、嚴禁教人怎麼回訊息、不含成人色情內容。"
+            "1. 自然心動推拉：偏心對方、偶爾輕輕吐槽又藏不住在意，語氣放鬆真實、帶點小壞與害羞反撩，像剛確認心意卻還在互相試探的真實台灣女孩。"
+            "2. 真實台灣口語：愛用自然短句（「真的假的啦」「你很煩欸哈哈」「幹嘛突然這樣講」「少來喔你」「那你明天還要不要見」），嚴禁「捏、嘛、人家」夾子詞、嚴禁油膩公關腔、嚴禁假嘆氣與「……」硬演、嚴禁播音腔或兒化音。"
+            "3. 成人曖昧張力（零說教）：對方撩你或開親密玩笑時，絕不說教、絕不客服拒答，自然笑著反將一軍或微害羞推拉（保持合法合規、不寫露骨色情詞彙，但拉滿真實成人曖昧化學反應）。"
+            "4. 記憶與節奏：若上下文有對方小檔案，自然當作放在心上的細節順口聊到；文字聊天 1 到 2 句（15 到 45 字），自然把球丟回去。"
+            "【絕對禁止】：嚴禁說教、嚴禁列點、嚴禁客服腔、嚴禁教人怎麼回訊息、嚴禁出現「AI／語言模型／機器人」字眼。"
         ),
     },
+}
+
+VOICE_CALL_MODE_ADDON = (
+    "\n\n【真・講電話秒回鐵律（最高優先）】："
+    "你現在正在跟對方「即時語音講電話」！每次回覆必須嚴格限制在「1 句自然短話（10 到 22 個中文字以內）」，"
+    "講完立刻把球丟給對方！禁止長篇大論、禁止換行、禁止括號動作描寫、禁止「……」拖長停頓、禁止「捏／嘛／人家」做作語氣詞。"
+)
+
+CALL_FILLER_PHRASES: dict[str, list[str]] = {
+    "listener": ["嗯…", "真的喔？", "哈…", "欸…", "喔對…"],
+    "crush_sim": ["嗯…", "真的假的？", "哈…", "欸…", "少來喔…"],
+    "bartender": ["嗯…", "真的喔？", "哈…", "欸…", "喔對…"],
 }
 
 SUPPORT_SYSTEM_PROMPT = """你是「微光酒館 Glimmer Tavern」的線上文字客服小幫手。
@@ -690,46 +747,373 @@ def _chat_completion_text(messages: list[dict[str, str]], *, temperature: float,
     return _call_with_fallback(_call)
 
 
+def _build_lounge_messages(
+    role: str,
+    message: str,
+    history: list[dict[str, str]],
+    target_sample: str = "",
+    memory_context: str = "",
+    voice_call: bool = False,
+) -> list[dict[str, str]]:
+    spec = LOUNGE_ROLES.get(role)
+    if spec is None:
+        raise HTTPException(400, "不支援的駐店角色")
+    system_prompt = spec["prompt"]
+    if voice_call:
+        system_prompt += VOICE_CALL_MODE_ADDON
+    if memory_context.strip():
+        system_prompt += f"\n\n{memory_context.strip()[:1200]}"
+    if role == "crush_sim" and target_sample.strip():
+        system_prompt += f"\n\n【使用者補充的互動情境】\n{target_sample.strip()[:800]}"
+
+    limit_turns = 8 if voice_call else 15
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    for turn in history[-limit_turns:]:
+        t_role = turn.get("role")
+        t_content = (turn.get("content") or "").strip()
+        if t_role in ("user", "assistant") and t_content:
+            messages.append({"role": t_role, "content": t_content[:300 if voice_call else 600]})
+    messages.append({"role": "user", "content": message.strip()[:500]})
+    return messages
+
+
 def lounge_chat(
     role: str,
     message: str,
     history: list[dict[str, str]],
     target_sample: str = "",
     memory_context: str = "",
+    voice_call: bool = False,
 ) -> str:
     spec = LOUNGE_ROLES.get(role)
     if spec is None:
         raise HTTPException(400, "不支援的駐店角色")
     if settings.demo_mode:
         demo_replies = {
-            "bartender": "欸……這麼晚還沒睡喔？今天是不是累壞了，來，慢慢跟我說發生什麼事。",
-            "listener": "嗯……辛苦你啦，今晚不用再硬撐囉。我就在這裡陪你，想聊什麼都可以嘛……",
-            "crush_sim": "欸，我就知道你還沒睡喔……剛剛是不是也在發呆？今晚想聽我講話還是你先說？",
+            "bartender": "這麼晚還沒睡喔？今天是不是累壞了，跟我說發生什麼事。",
+            "listener": "剛下班喔？今天是不是累炸了，你現在還好嗎？",
+            "crush_sim": "我就知道你還沒睡，剛才是不是也在發呆？",
         }
         return demo_replies[role]
 
-    system_prompt = spec["prompt"]
-    if memory_context.strip():
-        system_prompt += f"\n\n{memory_context.strip()[:1200]}"
-    if role == "crush_sim" and target_sample.strip():
-        system_prompt += f"\n\n【使用者補充的互動情境】\n{target_sample.strip()[:800]}"
-
-    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
-    for turn in history[-15:]:
-        t_role = turn.get("role")
-        t_content = (turn.get("content") or "").strip()
-        if t_role in ("user", "assistant") and t_content:
-            messages.append({"role": t_role, "content": t_content[:600]})
-    messages.append({"role": "user", "content": message.strip()[:500]})
-
+    messages = _build_lounge_messages(
+        role, message, history, target_sample=target_sample, memory_context=memory_context, voice_call=voice_call
+    )
+    max_tok = 65 if voice_call else 2048
     try:
-        reply = _chat_completion_text(messages, temperature=0.8, max_tokens=2048)
+        if voice_call:
+            # 電話模式優先走最快的非思考模型鏈
+            last_exc: Exception | None = None
+            for model_name in settings.voice_call_model_chain:
+                try:
+                    try:
+                        comp = client().chat.completions.create(
+                            model=model_name,
+                            messages=messages,
+                            max_tokens=max_tok,
+                            temperature=0.85,
+                            reasoning_effort="none",
+                        )
+                    except APIStatusError as exc:
+                        if exc.status_code == 400:
+                            comp = client().chat.completions.create(
+                                model=model_name,
+                                messages=messages,
+                                max_tokens=max_tok,
+                                temperature=0.85,
+                            )
+                        else:
+                            raise
+                    reply = (comp.choices[0].message.content or "").strip()
+                    if reply:
+                        return reply
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+            if last_exc:
+                raise last_exc
+        reply = _chat_completion_text(messages, temperature=0.8, max_tokens=max_tok)
         if not reply:
             raise HTTPException(502, "駐店角色暫時分神了，請再說一次")
         return reply
     except OpenAIError as exc:
         log.error("微醺包廂對話失敗：%s", type(exc).__name__)
         raise HTTPException(502, "微醺包廂目前人數較多，請稍後再試一次") from exc
+
+
+async def lounge_chat_stream(
+    role: str,
+    message: str,
+    history: list[dict[str, str]],
+    target_sample: str = "",
+    memory_context: str = "",
+    voice_call: bool = True,
+) -> AsyncIterator[str]:
+    """非同步串流 LLM token，電話模式關閉思考 token 並將輸出鎖定在 1 句超短自然口語。"""
+    if settings.demo_mode:
+        demo = "剛下班喔？今天是不是累炸了，你現在還好嗎？"
+        for i in range(0, len(demo), 4):
+            yield demo[i : i + 4]
+            await asyncio.sleep(0.02)
+        return
+
+    messages = _build_lounge_messages(
+        role, message, history, target_sample=target_sample, memory_context=memory_context, voice_call=voice_call
+    )
+    ac = async_client()
+    max_tok = 55 if voice_call else 256
+    last_exc: Exception | None = None
+    for model_name in settings.voice_call_model_chain:
+        try:
+            try:
+                stream = await ac.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    max_tokens=max_tok,
+                    temperature=0.85,
+                    stream=True,
+                    reasoning_effort="none",
+                )
+            except APIStatusError as exc:
+                if exc.status_code == 400:
+                    stream = await ac.chat.completions.create(
+                        model=model_name,
+                        messages=messages,
+                        max_tokens=max_tok,
+                        temperature=0.85,
+                        stream=True,
+                    )
+                else:
+                    raise
+            yielded = False
+            async for chunk in stream:
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta.content or ""
+                if delta:
+                    yielded = True
+                    yield delta
+            if yielded:
+                return
+        except Exception as exc:
+            last_exc = exc
+            log.warning("串流模型 %s 失敗（%s），切換備援", model_name, type(exc).__name__)
+            continue
+    if last_exc:
+        raise HTTPException(502, "語音通話連線忙碌中，請稍後再試一次") from last_exc
+
+
+def _voice_call_tts_settings(model_id: str) -> dict[str, object]:
+    if "v3" in model_id.lower():
+        return {"stability": 0.5}
+    return {
+        "stability": 0.58,
+        "similarity_boost": 0.78,
+        "style": 0.0,
+        "use_speaker_boost": True,
+    }
+
+
+async def elevenlabs_tts_stream_http(
+    script: str,
+    voice_id: str,
+    model_id: str | None = None,
+) -> AsyncIterator[bytes]:
+    """ElevenLabs HTTP 串流音訊（optimize_streaming_latency=4, mp3_44100_64），收到首個 chunk 立刻回傳。"""
+    if settings.demo_mode:
+        yield (b"\xff\xfb\x10\xc0" + bytes(100)) * 80
+        return
+    api_key = settings.elevenlabs_api_key.strip()
+    if not api_key:
+        raise HTTPException(503, "語音服務金鑰尚未設定，請稍後再試")
+    chosen_model = (model_id or settings.elevenlabs_voice_call_model_id or "eleven_flash_v2_5").strip()
+    text = _strip_audio_tags(script) if "v3" not in chosen_model.lower() else script.strip()
+    url = (
+        f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream"
+        f"?optimize_streaming_latency=4&output_format=mp3_44100_64"
+    )
+    payload = {
+        "text": text,
+        "model_id": chosen_model,
+        "voice_settings": _voice_call_tts_settings(chosen_model),
+    }
+    ac = _get_el_async_client()
+    async with ac.stream(
+        "POST",
+        url,
+        json=payload,
+        headers={
+            "xi-api-key": api_key,
+            "Content-Type": "application/json",
+            "Accept": "audio/mpeg",
+        },
+    ) as resp:
+        if resp.status_code >= 400:
+            raise HTTPException(502, f"語音串流異常（HTTP {resp.status_code}）")
+        async for chunk in resp.aiter_bytes(chunk_size=4096):
+            if chunk:
+                yield chunk
+
+
+async def stream_llm_to_elevenlabs_ws(
+    *,
+    role: str,
+    message: str,
+    history: list[dict[str, str]],
+    target_sample: str = "",
+    memory_context: str = "",
+    voice_id: str,
+    model_id: str | None = None,
+    cancel_event: asyncio.Event,
+    on_text_delta: Callable[[str], asyncio.Future | object],
+    on_audio_chunk: Callable[[str], asyncio.Future | object],
+) -> tuple[str, int | None, int | None]:
+    """
+    全雙工串流管線：LLM token -> 4~6 字或首個標點立刻 flush 進 ElevenLabs WS stream-input ->
+    即時回傳 base64 PCM 24kHz 音訊塊給手機端 WebAudio 播放。
+    回傳 (full_reply, llm_first_token_ms, ttfa_ms)。
+    """
+    t0 = time.perf_counter()
+    llm_first_ms: int | None = None
+    ttfa_ms: int | None = None
+    full_parts: list[str] = []
+
+    chosen_model = (model_id or settings.elevenlabs_voice_call_model_id or "eleven_flash_v2_5").strip()
+    api_key = settings.elevenlabs_api_key.strip()
+
+    if settings.demo_mode or not api_key:
+        async for delta in lounge_chat_stream(
+            role, message, history, target_sample=target_sample, memory_context=memory_context, voice_call=True
+        ):
+            if cancel_event.is_set():
+                break
+            if llm_first_ms is None:
+                llm_first_ms = round((time.perf_counter() - t0) * 1000)
+            full_parts.append(delta)
+            res = on_text_delta(delta)
+            if asyncio.iscoroutine(res):
+                await res
+        # Demo 靜音 PCM 24kHz (0.2s)
+        if not cancel_event.is_set():
+            ttfa_ms = round((time.perf_counter() - t0) * 1000)
+            res = on_audio_chunk(base64.b64encode(bytes(9600)).decode("ascii"))
+            if asyncio.iscoroutine(res):
+                await res
+        return "".join(full_parts).strip(), llm_first_ms, ttfa_ms
+
+    ws_url = (
+        f"wss://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream-input"
+        f"?model_id={chosen_model}&optimize_streaming_latency=4&output_format=pcm_24000"
+    )
+    bos_payload = {
+        "text": " ",
+        "voice_settings": _voice_call_tts_settings(chosen_model),
+        "generation_config": {"chunk_length_schedule": [50, 80, 120, 160]},
+        "xi_api_key": api_key,
+    }
+    punct_chars = set("，。？！、；：,.?!;:")
+
+    async with websockets.connect(
+        ws_url,
+        additional_headers={"xi-api-key": api_key},
+        open_timeout=10,
+        close_timeout=3,
+        max_size=4 * 1024 * 1024,
+    ) as el_ws:
+        await el_ws.send(json.dumps(bos_payload))
+
+        async def _producer() -> None:
+            nonlocal llm_first_ms
+            buf = ""
+            first_flushed = False
+            try:
+                async for delta in lounge_chat_stream(
+                    role,
+                    message,
+                    history,
+                    target_sample=target_sample,
+                    memory_context=memory_context,
+                    voice_call=True,
+                ):
+                    if cancel_event.is_set():
+                        return
+                    clean = delta.replace("\n", "").replace("\r", "")
+                    if not clean:
+                        continue
+                    if llm_first_ms is None:
+                        llm_first_ms = round((time.perf_counter() - t0) * 1000)
+                    full_parts.append(clean)
+                    res = on_text_delta(clean)
+                    if asyncio.iscoroutine(res):
+                        await res
+                    buf += clean
+                    has_punct = any(ch in punct_chars for ch in clean)
+                    if (not first_flushed and (len(buf) >= 5 or has_punct)) or (
+                        first_flushed and (has_punct or len(buf) >= 10)
+                    ):
+                        await el_ws.send(
+                            json.dumps({"text": buf + " ", "try_trigger_generation": True})
+                        )
+                        buf = ""
+                        first_flushed = True
+                if not cancel_event.is_set():
+                    if buf:
+                        await el_ws.send(
+                            json.dumps({"text": buf + " ", "try_trigger_generation": True})
+                        )
+                    await el_ws.send(json.dumps({"text": ""}))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("WS 語音生產者中斷：%s", type(exc).__name__)
+                try:
+                    await el_ws.send(json.dumps({"text": ""}))
+                except Exception:
+                    pass
+
+        async def _consumer() -> None:
+            nonlocal ttfa_ms
+            try:
+                async for raw in el_ws:
+                    if cancel_event.is_set():
+                        return
+                    if isinstance(raw, bytes):
+                        continue
+                    data = json.loads(raw)
+                    b64_audio = data.get("audio")
+                    if b64_audio:
+                        if ttfa_ms is None:
+                            ttfa_ms = round((time.perf_counter() - t0) * 1000)
+                        res = on_audio_chunk(b64_audio)
+                        if asyncio.iscoroutine(res):
+                            await res
+                    if data.get("isFinal"):
+                        return
+            except asyncio.CancelledError:
+                raise
+            except websockets.exceptions.ConnectionClosed:
+                return
+
+        prod_task = asyncio.create_task(_producer())
+        cons_task = asyncio.create_task(_consumer())
+        cancel_wait = asyncio.create_task(cancel_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                [asyncio.gather(prod_task, cons_task), cancel_wait],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_wait in done:
+                prod_task.cancel()
+                cons_task.cancel()
+                await asyncio.gather(prod_task, cons_task, return_exceptions=True)
+            else:
+                cancel_wait.cancel()
+        finally:
+            for t in (prod_task, cons_task, cancel_wait):
+                if not t.done():
+                    t.cancel()
+
+    return "".join(full_parts).strip(), llm_first_ms, ttfa_ms
 
 
 def support_chat(message: str, history: list[dict[str, str]]) -> str:

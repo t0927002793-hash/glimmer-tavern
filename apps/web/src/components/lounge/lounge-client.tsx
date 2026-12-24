@@ -187,6 +187,22 @@ export function LoungeClient() {
   const [callTapToPlayUrl, setCallTapToPlayUrl] = useState("");
   const [vipToast, setVipToast] = useState("");
   const [voiceQuotaNotice, setVoiceQuotaNotice] = useState("");
+  const [callSpeaking, setCallSpeaking] = useState(false);
+  const [callInterimText, setCallInterimText] = useState("");
+  const [callWsReady, setCallWsReady] = useState(false);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const wsPingRef = useRef<number | null>(null);
+  const activeTurnIdRef = useRef<string>("");
+  const activeTurnReplyRef = useRef<string>("");
+  const activeTurnRoleRef = useRef<RoleId>("listener");
+  const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const nextPlayTimeRef = useRef<number>(0);
+  const fillerBuffersRef = useRef<AudioBuffer[]>([]);
+  const fillerTimerRef = useRef<number | null>(null);
+  const gotFirstAudioRef = useRef<boolean>(false);
+  const vadTimerRef = useRef<number | null>(null);
+  const interimTextRef = useRef<string>("");
 
   const roleMeta = ROLES.find((r) => r.id === activeRole) ?? ROLES[0];
   const messages = threads[activeRole];
@@ -364,17 +380,309 @@ export function LoungeClient() {
     }
   }
 
+  /** 確保 WebAudio AudioContext 已啟動（iOS Safari 需於點擊事件解鎖）。 */
+  function ensureAudioContext(): AudioContext | null {
+    try {
+      const w = window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext };
+      const Ctor = w.AudioContext || w.webkitAudioContext;
+      if (!Ctor) return null;
+      if (!audioCtxRef.current) audioCtxRef.current = new Ctor();
+      if (audioCtxRef.current.state === "suspended") void audioCtxRef.current.resume().catch(() => {});
+      return audioCtxRef.current;
+    } catch {
+      return null;
+    }
+  }
+
+  /** <0.1s 全雙工插話打斷（Barge-in）：立刻停止所有 WebAudio 緩衝節點並通知後端取消合成。 */
+  function stopAllCallAudio(notifyServer = true) {
+    if (fillerTimerRef.current !== null) {
+      window.clearTimeout(fillerTimerRef.current);
+      fillerTimerRef.current = null;
+    }
+    for (const node of activeSourcesRef.current) {
+      try {
+        node.onended = null;
+        node.stop();
+        node.disconnect();
+      } catch {
+        /* ignore */
+      }
+    }
+    activeSourcesRef.current.clear();
+    nextPlayTimeRef.current = 0;
+    if (callAudioRef.current) {
+      try {
+        callAudioRef.current.pause();
+      } catch {
+        /* ignore */
+      }
+    }
+    setCallSpeaking(false);
+    if (notifyServer && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        wsRef.current.send(JSON.stringify({ type: "cancel" }));
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /** 將 ElevenLabs 串流回傳的 base64 PCM 24kHz（Int16LE）無縫排程播放於 WebAudio。 */
+  function enqueuePcmChunk(b64Pcm: string, sampleRate = 24000) {
+    const ctx = ensureAudioContext();
+    if (!ctx) return;
+    try {
+      const bin = window.atob(b64Pcm);
+      const len = bin.length;
+      if (len < 2) return;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+      const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(len / 2));
+      const float32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
+
+      const audioBuf = ctx.createBuffer(1, float32.length, sampleRate);
+      audioBuf.copyToChannel(float32, 0);
+      const source = ctx.createBufferSource();
+      source.buffer = audioBuf;
+      source.connect(ctx.destination);
+
+      const now = ctx.currentTime;
+      const startAt = Math.max(now + 0.015, nextPlayTimeRef.current);
+      nextPlayTimeRef.current = startAt + audioBuf.duration;
+
+      activeSourcesRef.current.add(source);
+      setCallSpeaking(true);
+      source.onended = () => {
+        activeSourcesRef.current.delete(source);
+        if (activeSourcesRef.current.size === 0) setCallSpeaking(false);
+      };
+      source.start(startAt);
+    } catch {
+      /* ignore malformed chunk */
+    }
+  }
+
+  /** 預載 0.3~0.5s 同音色自然過渡墊詞，超過 350ms 尚未收到雲端首音時無縫銜接。 */
+  function preloadCallFillers(role: RoleId) {
+    fillerBuffersRef.current = [];
+    const ctx = ensureAudioContext();
+    if (!ctx) return;
+    for (let i = 0; i < 5; i++) {
+      void fetch(`/api/v1/lounge/filler/${role}/${i}`)
+        .then((r) => (r.ok ? r.arrayBuffer() : null))
+        .then((ab) => (ab ? ctx.decodeAudioData(ab.slice(0)) : null))
+        .then((decoded) => {
+          if (decoded) fillerBuffersRef.current.push(decoded);
+        })
+        .catch(() => {});
+    }
+  }
+
+  function playSubtleFiller() {
+    if (gotFirstAudioRef.current) return;
+    const buffers = fillerBuffersRef.current;
+    const ctx = ensureAudioContext();
+    if (!ctx || buffers.length === 0) return;
+    try {
+      const chosen = buffers[Math.floor(Math.random() * buffers.length)];
+      const srcNode = ctx.createBufferSource();
+      const gain = ctx.createGain();
+      gain.gain.value = 0.82;
+      srcNode.buffer = chosen;
+      srcNode.connect(gain);
+      gain.connect(ctx.destination);
+      const startAt = Math.max(ctx.currentTime + 0.01, nextPlayTimeRef.current);
+      nextPlayTimeRef.current = startAt + chosen.duration * 0.92;
+      activeSourcesRef.current.add(srcNode);
+      setCallSpeaking(true);
+      srcNode.onended = () => {
+        activeSourcesRef.current.delete(srcNode);
+        if (activeSourcesRef.current.size === 0) setCallSpeaking(false);
+      };
+      srcNode.start(startAt);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** 進入通話模式即預熱全雙工 WebSocket 持久連線，並預載同音色自然墊詞。 */
+  useEffect(() => {
+    if (!callOpen) {
+      stopAllCallAudio(true);
+      if (wsPingRef.current !== null) {
+        window.clearInterval(wsPingRef.current);
+        wsPingRef.current = null;
+      }
+      if (wsRef.current) {
+        try {
+          wsRef.current.close();
+        } catch {
+          /* ignore */
+        }
+        wsRef.current = null;
+      }
+      setCallWsReady(false);
+      return;
+    }
+
+    preloadCallFillers(activeRole);
+    let closedByUser = false;
+
+    function connectWs() {
+      if (closedByUser) return;
+      try {
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const ws = new WebSocket(`${proto}//${window.location.host}/api/v1/lounge/ws-call`);
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          setCallWsReady(true);
+          if (wsPingRef.current !== null) window.clearInterval(wsPingRef.current);
+          wsPingRef.current = window.setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: "ping" }));
+            }
+          }, 25000);
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(String(event.data || "{}"));
+            if (msg.type === "pong" || msg.type === "cancelled") return;
+            if (msg.type === "memory_update") {
+              if (msg.memory_snapshot) setMemory(msg.memory_snapshot);
+              if (msg.memory_updated && msg.memory_teaser) triggerMemoryToast(msg.memory_teaser);
+              return;
+            }
+            if (msg.turn_id && msg.turn_id !== activeTurnIdRef.current) return;
+
+            if (msg.type === "text_delta" && typeof msg.delta === "string") {
+              activeTurnReplyRef.current += msg.delta;
+              setCallCaption(activeTurnReplyRef.current);
+            } else if (msg.type === "audio_chunk" && typeof msg.audio === "string") {
+              if (!gotFirstAudioRef.current) {
+                gotFirstAudioRef.current = true;
+                if (fillerTimerRef.current !== null) {
+                  window.clearTimeout(fillerTimerRef.current);
+                  fillerTimerRef.current = null;
+                }
+              }
+              enqueuePcmChunk(msg.audio, Number(msg.sample_rate || 24000));
+            } else if (msg.type === "turn_done") {
+              if (fillerTimerRef.current !== null) {
+                window.clearTimeout(fillerTimerRef.current);
+                fillerTimerRef.current = null;
+              }
+              const finalReply = (msg.reply || activeTurnReplyRef.current || "").trim();
+              setCallCaption(msg.voice_quota_notice ? finalReply + "\n\n" + msg.voice_quota_notice : finalReply);
+              if (msg.voice_quota_notice) setVoiceQuotaNotice(msg.voice_quota_notice);
+              setCallTurns((n) => n + 1);
+              if (typeof msg.remaining_free !== "undefined") setRemainingFree(msg.remaining_free);
+              if (finalReply) {
+                const replyMsg: Message = {
+                  id: "ca-" + Date.now(),
+                  role: "assistant",
+                  content: finalReply,
+                  audioUrl: msg.preset_audio_url || null,
+                };
+                const targetRole = activeTurnRoleRef.current;
+                setThreads((prev) => ({ ...prev, [targetRole]: [...prev[targetRole], replyMsg] }));
+              }
+              if (msg.preset_audio_url) playCallReply(msg.preset_audio_url);
+              setCallBusy(false);
+            } else if (msg.type === "error") {
+              if (fillerTimerRef.current !== null) {
+                window.clearTimeout(fillerTimerRef.current);
+                fillerTimerRef.current = null;
+              }
+              if (msg.paywall_required || msg.status === 402) {
+                setCallPaywallMsg(msg.message || "免費語音通話體驗已達上限");
+                setShowCliffhangerLock(true);
+              } else {
+                setCallCaption(msg.message || "通話連線稍微分神了，再講一次試試看");
+              }
+              setCallBusy(false);
+            }
+          } catch {
+            /* ignore */
+          }
+        };
+
+        ws.onclose = () => {
+          setCallWsReady(false);
+          if (!closedByUser) {
+            window.setTimeout(connectWs, 1500);
+          }
+        };
+      } catch {
+        setCallWsReady(false);
+      }
+    }
+
+    connectWs();
+    return () => {
+      closedByUser = true;
+      if (wsPingRef.current !== null) {
+        window.clearInterval(wsPingRef.current);
+        wsPingRef.current = null;
+      }
+      if (wsRef.current) {
+        try {
+          wsRef.current.close();
+        } catch {
+          /* ignore */
+        }
+        wsRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [callOpen, activeRole]);
+
   async function sendVoiceCallTurn(spokenText: string) {
     const text = spokenText.trim();
-    if (!text || callBusy) return;
+    if (!text) return;
+    stopAllCallAudio(true);
     setCallPaywallMsg("");
     setCallBusy(true);
     setCallInput("");
+    setCallInterimText("");
+    interimTextRef.current = "";
+    gotFirstAudioRef.current = false;
 
     const userMsg: Message = { id: "cu-" + Date.now(), role: "user", content: text };
-    const historyPayload = [...messages, userMsg].slice(-15).map((m) => ({ role: m.role, content: m.content }));
+    const historyPayload = [...messages, userMsg].slice(-10).map((m) => ({ role: m.role, content: m.content }));
     setThreads((prev) => ({ ...prev, [activeRole]: [...prev[activeRole], userMsg] }));
 
+    // 若 350ms 內尚未收到雲端首音，自動播放 0.3s 同音色自然過渡墊詞消除冷場
+    fillerTimerRef.current = window.setTimeout(() => {
+      playSubtleFiller();
+    }, 350);
+
+    // 優先走全雙工 WebSocket 串流管線（WS -> LLM stream -> ElevenLabs Flash v2.5 WS PCM 24kHz）
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      const turnId = "t-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6);
+      activeTurnIdRef.current = turnId;
+      activeTurnReplyRef.current = "";
+      activeTurnRoleRef.current = activeRole;
+      setCallCaption("");
+      ws.send(
+        JSON.stringify({
+          type: "turn",
+          turn_id: turnId,
+          role: activeRole,
+          message: text,
+          history: historyPayload.slice(0, -1),
+          pass_code: passCode,
+          visitor_id: visitorId,
+        }),
+      );
+      return;
+    }
+
+    // 備援：HTTP 低延遲音訊串流（/api/v1/lounge/chat -> /api/v1/lounge/tts-stream）
     try {
       const res = await api<LoungeChatResponse>("/lounge/chat", {
         method: "POST",
@@ -387,6 +695,10 @@ export function LoungeClient() {
           voice_call: true,
         }),
       });
+      if (fillerTimerRef.current !== null) {
+        window.clearTimeout(fillerTimerRef.current);
+        fillerTimerRef.current = null;
+      }
       setCallCaption(res.voice_quota_notice ? res.reply + "\n\n" + res.voice_quota_notice : res.reply);
       if (res.voice_quota_notice) setVoiceQuotaNotice(res.voice_quota_notice);
       setCallTurns((n) => n + 1);
@@ -403,9 +715,14 @@ export function LoungeClient() {
       setThreads((prev) => ({ ...prev, [activeRole]: [...prev[activeRole], replyMsg] }));
 
       if (res.audio_url) {
+        gotFirstAudioRef.current = true;
         playCallReply(res.audio_url);
       }
     } catch (reason) {
+      if (fillerTimerRef.current !== null) {
+        window.clearTimeout(fillerTimerRef.current);
+        fillerTimerRef.current = null;
+      }
       if (reason instanceof ApiError && reason.status === 402) {
         setCallPaywallMsg(errorText(reason));
         setShowCliffhangerLock(true);
@@ -420,16 +737,13 @@ export function LoungeClient() {
   /** 在使用者點擊「📞 語音通話」的同一個事件裡同步解鎖 AudioContext 與可重複使用的 <audio>（iOS Safari／Threads／IG／LINE 內建瀏覽器防靜音）。 */
   function unlockCallAudio() {
     try {
-      const w = window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext };
-      const Ctor = w.AudioContext || w.webkitAudioContext;
-      if (Ctor) {
-        if (!audioCtxRef.current) audioCtxRef.current = new Ctor();
-        if (audioCtxRef.current.state === "suspended") void audioCtxRef.current.resume().catch(() => {});
-        const buf = audioCtxRef.current.createBuffer(1, 1, 22050);
-        const src = audioCtxRef.current.createBufferSource();
-        src.buffer = buf;
-        src.connect(audioCtxRef.current.destination);
-        src.start(0);
+      const ctx = ensureAudioContext();
+      if (ctx) {
+        const buf = ctx.createBuffer(1, 1, 24000);
+        const srcNode = ctx.createBufferSource();
+        srcNode.buffer = buf;
+        srcNode.connect(ctx.destination);
+        srcNode.start(0);
       }
     } catch {
       /* 不支援 Web Audio 時仍以 <audio> 解鎖 */
@@ -470,20 +784,55 @@ export function LoungeClient() {
     callAudioRef.current = el;
     el.pause();
     el.src = url;
+    setCallSpeaking(true);
+    el.onended = () => setCallSpeaking(false);
     void el.play().then(
       () => setCallTapToPlayUrl(""),
-      (err: unknown) => {
+      () => {
+        setCallSpeaking(false);
         setCallTapToPlayUrl(url);
       },
     );
   }
 
+  function flushListeningNow() {
+    if (vadTimerRef.current !== null) {
+      window.clearTimeout(vadTimerRef.current);
+      vadTimerRef.current = null;
+    }
+    const text = interimTextRef.current.trim();
+    if (recognitionRef.current) {
+      try {
+        (recognitionRef.current as { stop: () => void }).stop();
+      } catch {
+        /* ignore */
+      }
+    }
+    setCallListening(false);
+    setCallInterimText("");
+    interimTextRef.current = "";
+    if (text) void sendVoiceCallTurn(text);
+  }
+
+  function handleBargeInAndListen() {
+    stopAllCallAudio(true);
+    setCallBusy(false);
+    if (!callListening && !callTextOnly) {
+      toggleVoiceMic();
+    }
+  }
+
   function toggleVoiceMic() {
+    type SpeechRecEvent = {
+      results: ArrayLike<{ isFinal?: boolean; 0?: { transcript: string } }>;
+    };
     type SpeechRecCtor = new () => {
       lang: string;
+      continuous: boolean;
       interimResults: boolean;
       maxAlternatives: number;
-      onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+      onresult: ((e: SpeechRecEvent) => void) | null;
+      onspeechstart: (() => void) | null;
       onerror: ((e?: { error?: string }) => void) | null;
       onend: (() => void) | null;
       start: () => void;
@@ -495,30 +844,64 @@ export function LoungeClient() {
       setCallTextOnly(true);
       return;
     }
+    // 若正在講話中按下麥克風：直接送出目前講完的內容（零等待）
     if (callListening && recognitionRef.current) {
-      (recognitionRef.current as { stop: () => void }).stop();
-      setCallListening(false);
+      flushListeningNow();
       return;
     }
-    const rec = new Ctor() as InstanceType<SpeechRecCtor> & { onerror: ((e?: { error?: string }) => void) | null };
+    // 插話打斷（Barge-in）：按下麥克風瞬間立刻閉嘴並取消合成
+    stopAllCallAudio(true);
+    setCallBusy(false);
+    interimTextRef.current = "";
+    setCallInterimText("");
+
+    const rec = new Ctor();
     rec.lang = "zh-TW";
-    rec.interimResults = false;
+    rec.continuous = true;
+    rec.interimResults = true;
     rec.maxAlternatives = 1;
     recognitionRef.current = rec;
     setCallListening(true);
-    rec.onresult = (event) => {
-      const transcript = event.results[0]?.[0]?.transcript || "";
-      setCallListening(false);
-      if (transcript.trim()) void sendVoiceCallTurn(transcript);
+
+    rec.onspeechstart = () => {
+      if (activeSourcesRef.current.size > 0) stopAllCallAudio(true);
     };
+
+    rec.onresult = (event) => {
+      let combined = "";
+      for (let i = 0; i < event.results.length; i++) {
+        combined += event.results[i]?.[0]?.transcript || "";
+      }
+      const trimmed = combined.trim();
+      if (!trimmed) return;
+      interimTextRef.current = trimmed;
+      setCallInterimText(trimmed);
+
+      // 0.7s（700ms）VAD 語音停頓自動送出門檻，徹底消除乾等
+      if (vadTimerRef.current !== null) window.clearTimeout(vadTimerRef.current);
+      vadTimerRef.current = window.setTimeout(() => {
+        flushListeningNow();
+      }, 700);
+    };
+
     rec.onerror = (e?: { error?: string }) => {
+      if (vadTimerRef.current !== null) {
+        window.clearTimeout(vadTimerRef.current);
+        vadTimerRef.current = null;
+      }
       setCallListening(false);
       const code = e?.error || "";
       if (["not-allowed", "service-not-allowed", "audio-capture"].includes(code) || !code) {
         setCallTextOnly(true);
       }
     };
-    rec.onend = () => setCallListening(false);
+
+    rec.onend = () => {
+      setCallListening(false);
+      if (interimTextRef.current.trim()) {
+        flushListeningNow();
+      }
+    };
     rec.start();
   }
 
@@ -933,17 +1316,47 @@ export function LoungeClient() {
 
           {/* Breathing Character Avatar */}
           <div className="flex flex-col items-center">
-            <div className="relative flex size-36 items-center justify-center">
+            <button type="button" onClick={handleBargeInAndListen} title="點一下立即插話" className="relative flex size-36 items-center justify-center focus:outline-none">
               <div className="call-pulse absolute inset-0 rounded-full bg-amber/25 blur-xl" />
               <div className="call-pulse absolute inset-2 rounded-full border border-amber/40" />
               <div className="relative flex size-28 items-center justify-center rounded-full border-2 border-amber/70 bg-ink text-5xl shadow-[0_0_40px_rgba(224,159,62,0.35)]">
                 {roleMeta.avatar}
               </div>
-            </div>
+            </button>
             <h2 className="mt-5 font-display text-2xl font-semibold text-cream">{roleMeta.name}</h2>
             <p className="mt-1 text-xs text-amber">
-              🔥 微醺默契度 {baseWarmth}° · {callBusy ? "正在貼耳回應你…" : callListening ? "正在傾聽你的聲音…" : "電話連線中"}
+              🔥 微醺默契度 {baseWarmth}° ·{" "}
+              {callListening
+                ? "聽你說…"
+                : callSpeaking
+                  ? "正在開口…（點頭像可插話）"
+                  : callBusy
+                    ? "聽到了，馬上回你…"
+                    : callWsReady
+                      ? "全雙工電話連線中"
+                      : "電話連線中"}
             </p>
+            {callListening && callInterimText && (
+              <div className="mt-2 flex items-center gap-2 rounded-full border border-amber/40 bg-amber/10 px-3.5 py-1 text-xs text-cream">
+                <span className="max-w-[200px] truncate">「{callInterimText}」</span>
+                <button
+                  type="button"
+                  onClick={flushListeningNow}
+                  className="shrink-0 rounded-full bg-amber px-2.5 py-0.5 font-semibold text-ink"
+                >
+                  ⚡ 立即送出
+                </button>
+              </div>
+            )}
+            {(callSpeaking || callBusy) && !callListening && (
+              <button
+                type="button"
+                onClick={handleBargeInAndListen}
+                className="mt-2 rounded-full border border-amber/50 bg-black/50 px-3.5 py-1 text-xs text-amber hover:bg-amber/15"
+              >
+                ✋ 插話打斷
+              </button>
+            )}
 
             {/* Live Waveform */}
             <div className="mt-5 flex h-9 w-56 items-center justify-between gap-1.5" aria-hidden="true">
@@ -1010,7 +1423,6 @@ export function LoungeClient() {
               <button
                 type="button"
                 onClick={toggleVoiceMic}
-                disabled={callBusy}
                 className={
                   "flex size-16 flex-col items-center justify-center rounded-full border text-xs font-semibold transition " +
                   (callListening
@@ -1019,7 +1431,7 @@ export function LoungeClient() {
                 }
               >
                 <span className="text-xl">{callListening ? "🎙️" : "🎤"}</span>
-                <span>{callListening ? "聆聽中" : "說話"}</span>
+                <span>{callListening ? "送出" : callSpeaking ? "插話" : "說話"}</span>
               </button>
 
               )}
