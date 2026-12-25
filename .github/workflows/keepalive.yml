@@ -8,15 +8,24 @@ on:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
-      - name: Ping Glimmer Tavern health
+      - name: Ping Glimmer Tavern health (with cold-start retry)
         run: |
           start=$(date +%s%N)
-          curl -fsS --max-time 20 https://glimmer-tavern.onrender.com/api/v1/health
+          curl -fsS --max-time 60 --retry 4 --retry-delay 5 --retry-all-errors https://glimmer-tavern.onrender.com/api/v1/health
           echo
           end=$(date +%s%N)
           echo "health ok, latency $(( (end - start) / 1000000 )) ms"
+
+
+
+
+
+
+
+
+
 
 
 
