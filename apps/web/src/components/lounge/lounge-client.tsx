@@ -659,12 +659,32 @@ export function LoungeClient() {
       try {
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
         const activePass = getActivePassCode();
-        const wsQuery = activePass ? `?pass_code=${encodeURIComponent(activePass)}` : "";
+        const warmParams = new URLSearchParams();
+        if (activePass) warmParams.set("pass_code", activePass);
+        const warmRole = activeRoleRef.current || activeRole;
+        const warmVid = visitorIdRef.current || visitorId;
+        if (warmRole) warmParams.set("role", warmRole);
+        if (warmVid) warmParams.set("visitor_id", warmVid);
+        const wsQueryStr = warmParams.toString();
+        const wsQuery = wsQueryStr ? `?${wsQueryStr}` : "";
         const ws = new WebSocket(`${proto}//${window.location.host}/api/v1/lounge/ws-call${wsQuery}`);
         wsRef.current = ws;
 
         ws.onopen = () => {
           setCallWsReady(true);
+          try {
+            // 告知後端目前角色與訪客，讓伺服器在使用者講第一句前完成連線與熟客記憶預熱
+            ws.send(
+              JSON.stringify({
+                type: "hello",
+                role: activeRoleRef.current || activeRole,
+                visitor_id: visitorIdRef.current || visitorId,
+                pass_code: getActivePassCode(),
+              }),
+            );
+          } catch {
+            /* ignore */
+          }
           if (wsPingRef.current !== null) window.clearInterval(wsPingRef.current);
           wsPingRef.current = window.setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {

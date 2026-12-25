@@ -1908,6 +1908,7 @@ def _ws_precheck_turn(
     strict_pass: bool = True,
     visitor_id: str,
     history: list[dict[str, str]],
+    cached_memory: dict | None = None,
 ) -> dict:
     db = SessionLocal()
     try:
@@ -1961,12 +1962,19 @@ def _ws_precheck_turn(
             consume_ip_daily_quota(db, "lounge_call_free", ip, 2, status_code=402, detail=free_call_detail)
 
         vid = visitor_id.strip()[:80]
-        mem = (
-            memory_engine.get_or_create_memory(db, visitor_id=vid or pcode, role=role, pass_code=pcode)
-            if (vid or pcode)
-            else None
-        )
-        mem_ctx = memory_engine.format_memory_for_prompt(mem) if mem is not None else ""
+        mem_key = f"{vid}|{pcode}|{role}"
+        if cached_memory is not None and mem_key in cached_memory:
+            # 接通時已預載熟客記憶，首句不必再查一次 DB；用過即丟，後續回合重新讀取最新記憶
+            mem_ctx = cached_memory.pop(mem_key)
+        else:
+            mem = (
+                memory_engine.get_or_create_memory(db, visitor_id=vid or pcode, role=role, pass_code=pcode)
+                if (vid or pcode)
+                else None
+            )
+            mem_ctx = memory_engine.format_memory_for_prompt(mem) if mem is not None else ""
+            if cached_memory is not None:
+                cached_memory[mem_key] = mem_ctx
         return {
             "unlocked_by_pass": unlocked_by_pass,
             "pcode": pcode,
@@ -2028,6 +2036,32 @@ def _ws_post_turn_bg(
         db.close()
 
 
+def _ws_prewarm_db(*, pass_code: str, visitor_id: str, roles: list[str], cache: dict[str, str]) -> None:
+    """通話接通時預熱 DB 連線並預載熟客記憶（只讀，不扣任何額度）。"""
+    db = SessionLocal()
+    try:
+        db.execute(text("SELECT 1"))
+        pcode = ""
+        if pass_code.strip():
+            try:
+                pcode = verify_active_pass(db, pass_code).code
+            except HTTPException:
+                pcode = ""
+        vid = (visitor_id or "").strip()[:80]
+        if not (vid or pcode):
+            return
+        for role in roles:
+            try:
+                mem = memory_engine.get_or_create_memory(db, visitor_id=vid or pcode, role=role, pass_code=pcode)
+                cache[f"{vid}|{pcode}|{role}"] = memory_engine.format_memory_for_prompt(mem) if mem is not None else ""
+            except Exception:
+                db.rollback()
+    except Exception:
+        log.info("WS 預熱 DB 略過", exc_info=True)
+    finally:
+        db.close()
+
+
 @app.websocket("/api/v1/lounge/ws-call")
 async def lounge_ws_call(ws: WebSocket):
     """
@@ -2040,6 +2074,32 @@ async def lounge_ws_call(ws: WebSocket):
     ws_fallback_pass, ws_fallback_explicit = _extract_pass_code("", ws)
     active_task: asyncio.Task | None = None
     active_cancel: asyncio.Event | None = None
+
+    # 接通瞬間背景預熱：DB 連線＋熟客記憶預載、LLM 連線池、ElevenLabs HTTP 與 WS 預連線。
+    # 使用者講第一句的 1～3 秒內完成，首句不再付冷連線成本。
+    warm_visitor = (ws.query_params.get("visitor_id") or "").strip()[:80]
+    warm_role = (ws.query_params.get("role") or "").strip()
+    warm_memory: dict[str, str] = {}
+    el_pool = ai.ElevenLabsWarmPool()
+    warm_tasks: list[asyncio.Task] = []
+
+    def _warm_voices_for(role: str) -> list[str]:
+        if role in ai.LOUNGE_ROLES:
+            spec = ai.LOUNGE_ROLES[role]
+            return [ai._resolve_elevenlabs_voice_id(voice=spec["voice"], gender=spec.get("gender"), role=role)]
+        return list(dict.fromkeys([settings.voice_id_female, settings.voice_id_male]))
+
+    def _start_prewarm(role: str, visitor_id: str) -> None:
+        model_id = (settings.elevenlabs_voice_call_model_id or "eleven_flash_v2_5").strip()
+        warm_tasks.append(asyncio.create_task(asyncio.to_thread(
+            _ws_prewarm_db, pass_code=ws_fallback_pass, visitor_id=visitor_id, roles=[role] if role in ai.LOUNGE_ROLES else list(ai.LOUNGE_ROLES), cache=warm_memory
+        )))
+        warm_tasks.append(asyncio.create_task(ai.warm_llm_connection()))
+        warm_tasks.append(asyncio.create_task(ai.warm_elevenlabs_http()))
+        for vid_ in _warm_voices_for(role):
+            el_pool.start_prewarm(vid_, model_id)
+
+    _start_prewarm(warm_role, warm_visitor)
 
     async def _cancel_active() -> None:
         nonlocal active_task, active_cancel
@@ -2084,6 +2144,7 @@ async def lounge_ws_call(ws: WebSocket):
                 strict_pass=strict_pass,
                 visitor_id=visitor_id,
                 history=history,
+                cached_memory=warm_memory,
             )
         except HTTPException as exc:
             detail = exc.detail
@@ -2127,6 +2188,7 @@ async def lounge_ws_call(ws: WebSocket):
                     memory_context=ctx["mem_ctx"],
                     voice_id=voice_id,
                     cancel_event=cancel_ev,
+                    el_ws_pool=el_pool,
                     on_text_delta=_send_text,
                     on_audio_chunk=_send_audio,
                 )
@@ -2235,6 +2297,12 @@ async def lounge_ws_call(ws: WebSocket):
             elif msg_type == "cancel":
                 await _cancel_active()
                 await ws.send_json({"type": "cancelled"})
+            elif msg_type == "hello":
+                # 前端接通後立刻告知角色與訪客，補做該角色的記憶預載與音色預連線
+                h_role = str(data.get("role") or "").strip()
+                h_vid = str(data.get("visitor_id") or "").strip()[:80]
+                if (h_role and h_role != warm_role) or (h_vid and h_vid != warm_visitor):
+                    _start_prewarm(h_role or warm_role, h_vid or warm_visitor)
             elif msg_type == "turn":
                 await _cancel_active()
                 turn_id = str(data.get("turn_id") or secrets.token_hex(6))
@@ -2244,6 +2312,14 @@ async def lounge_ws_call(ws: WebSocket):
         await _cancel_active()
     except Exception:
         await _cancel_active()
+    finally:
+        for t in warm_tasks:
+            if not t.done():
+                t.cancel()
+        try:
+            await el_pool.aclose()
+        except Exception:
+            pass
 
 
 class AdminVoiceAuditionRequest(BaseModel):

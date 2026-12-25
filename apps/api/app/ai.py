@@ -973,6 +973,7 @@ async def stream_llm_to_elevenlabs_ws(
     cancel_event: asyncio.Event,
     on_text_delta: Callable[[str], asyncio.Future | object],
     on_audio_chunk: Callable[[str], asyncio.Future | object],
+    el_ws_pool: "ElevenLabsWarmPool | None" = None,
 ) -> tuple[str, int | None, int | None]:
     """
     全雙工串流管線：LLM token -> 4~6 字或首個標點立刻 flush 進 ElevenLabs WS stream-input ->
@@ -1020,13 +1021,18 @@ async def stream_llm_to_elevenlabs_ws(
     }
     punct_chars = set("，。？！、；：,.?!;:")
 
-    async with websockets.connect(
-        ws_url,
-        additional_headers={"xi-api-key": api_key},
-        open_timeout=10,
-        close_timeout=3,
-        max_size=4 * 1024 * 1024,
-    ) as el_ws:
+    el_ws = None
+    if el_ws_pool is not None:
+        el_ws = el_ws_pool.take(voice_id, chosen_model)
+    if el_ws is None:
+        el_ws = await websockets.connect(
+            ws_url,
+            additional_headers={"xi-api-key": api_key},
+            open_timeout=10,
+            close_timeout=3,
+            max_size=4 * 1024 * 1024,
+        )
+    try:
         await el_ws.send(json.dumps(bos_payload))
 
         async def _producer() -> None:
@@ -1121,6 +1127,14 @@ async def stream_llm_to_elevenlabs_ws(
                 if not t.done():
                     t.cancel()
 
+    finally:
+        try:
+            await el_ws.close()
+        except Exception:
+            pass
+        if el_ws_pool is not None:
+            el_ws_pool.schedule_refill(voice_id, chosen_model)
+
     return "".join(full_parts).strip(), llm_first_ms, ttfa_ms
 
 
@@ -1142,3 +1156,149 @@ def support_chat(message: str, history: list[dict[str, str]]) -> str:
     except OpenAIError as exc:
         log.error("客服小幫手回覆失敗：%s", type(exc).__name__)
         raise HTTPException(502, "客服小幫手暫時忙碌中，請稍後再試或來信 t0927002793@gmail.com") from exc
+
+
+def _ws_is_open(conn: object) -> bool:
+    state = getattr(conn, "state", None)
+    if state is not None:
+        return getattr(state, "name", str(state)) == "OPEN"
+    return not bool(getattr(conn, "closed", False))
+
+
+def elevenlabs_stream_input_url(voice_id: str, model_id: str) -> str:
+    lang_qs = "&language_code=zh" if tts_preprocess.supports_language_code(model_id) else ""
+    return (
+        f"wss://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream-input"
+        f"?model_id={model_id}&optimize_streaming_latency=4&output_format=pcm_24000{lang_qs}"
+    )
+
+
+async def warm_llm_connection() -> None:
+    """通話接通瞬間預熱 LLM 連線池（TCP＋TLS＋HTTP keep-alive），讓首句不必再付冷連線成本。"""
+    if settings.demo_mode or not settings.effective_api_key:
+        return
+    ac = async_client()
+    try:
+        await ac.models.list(timeout=8)
+        return
+    except Exception:
+        pass
+    try:
+        chain = settings.voice_call_model_chain
+        if chain:
+            await ac.chat.completions.create(
+                model=chain[0],
+                messages=[{"role": "user", "content": "嗯"}],
+                max_tokens=1,
+                temperature=0,
+                timeout=8,
+            )
+    except Exception:
+        pass
+
+
+async def warm_elevenlabs_http() -> None:
+    """預熱到 api.elevenlabs.io 的 DNS／TLS 與 HTTP keep-alive 連線池。"""
+    api_key = settings.elevenlabs_api_key.strip()
+    if settings.demo_mode or not api_key:
+        return
+    try:
+        await _get_el_async_client().get(
+            "https://api.elevenlabs.io/v1/models",
+            headers={"xi-api-key": api_key},
+            timeout=8,
+        )
+    except Exception:
+        pass
+
+
+class ElevenLabsWarmPool:
+    """每通語音通話專屬的 ElevenLabs WS 預連線池。
+
+    接通瞬間先把 stream-input WebSocket 的 TCP＋TLS＋WS 握手做完並保留；
+    首句送達時直接取用已開好的連線，省掉首句的握手等待。每回合結束後背景補回一條。
+    ElevenLabs 對閒置未送 BOS 的連線約 20 秒會關閉，取用時若已關閉就退回即時新建。
+    """
+
+    def __init__(self) -> None:
+        self._idle: dict[tuple[str, str], object] = {}
+        self._pending: dict[tuple[str, str], asyncio.Task] = {}
+        self._bg: set[asyncio.Task] = set()
+        self._closed = False
+
+    async def _connect(self, voice_id: str, model_id: str):
+        return await websockets.connect(
+            elevenlabs_stream_input_url(voice_id, model_id),
+            additional_headers={"xi-api-key": settings.elevenlabs_api_key.strip()},
+            open_timeout=10,
+            close_timeout=3,
+            max_size=4 * 1024 * 1024,
+        )
+
+    async def prewarm(self, voice_id: str, model_id: str) -> None:
+        if self._closed or settings.demo_mode or not settings.elevenlabs_api_key.strip():
+            return
+        key = (voice_id, model_id)
+        old = self._idle.get(key)
+        if old is not None and _ws_is_open(old):
+            return
+        try:
+            conn = await self._connect(voice_id, model_id)
+        except Exception as exc:
+            log.info("ElevenLabs 預連線略過：%s", type(exc).__name__)
+            return
+        if self._closed:
+            try:
+                await conn.close()
+            except Exception:
+                pass
+            return
+        prev = self._idle.get(key)
+        self._idle[key] = conn
+        if prev is not None and prev is not conn:
+            try:
+                await prev.close()
+            except Exception:
+                pass
+
+    def start_prewarm(self, voice_id: str, model_id: str) -> None:
+        key = (voice_id, model_id)
+        task = self._pending.get(key)
+        if task is not None and not task.done():
+            return
+        idle = self._idle.get(key)
+        if idle is not None and _ws_is_open(idle):
+            return
+        self._pending[key] = asyncio.create_task(self.prewarm(voice_id, model_id))
+
+    def schedule_refill(self, voice_id: str, model_id: str) -> None:
+        if self._closed:
+            return
+        t = asyncio.create_task(self._refill_later(voice_id, model_id))
+        self._bg.add(t)
+        t.add_done_callback(self._bg.discard)
+
+    async def _refill_later(self, voice_id: str, model_id: str) -> None:
+        await asyncio.sleep(0.05)
+        await self.prewarm(voice_id, model_id)
+
+    def take(self, voice_id: str, model_id: str):
+        conn = self._idle.pop((voice_id, model_id), None)
+        if conn is not None and _ws_is_open(conn):
+            return conn
+        return None
+
+    async def aclose(self) -> None:
+        self._closed = True
+        tasks = [t for t in list(self._pending.values()) + list(self._bg) if not t.done()]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        conns = list(self._idle.values())
+        self._idle.clear()
+        for c in conns:
+            try:
+                await c.close()
+            except Exception:
+                pass
