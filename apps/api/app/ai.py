@@ -1178,14 +1178,19 @@ async def warm_llm_connection() -> None:
     if settings.demo_mode or not settings.effective_api_key:
         return
     ac = async_client()
-    try:
-        await ac.models.list(timeout=8)
-        return
-    except Exception:
-        pass
-    try:
+
+    async def _models() -> None:
+        try:
+            await ac.models.list(timeout=8)
+        except Exception:
+            pass
+
+    async def _one_token() -> None:
+        # 真正打一次 1 token 的通話模型請求，讓模型端路由與串流路徑一起熱起來
         chain = settings.voice_call_model_chain
-        if chain:
+        if not chain:
+            return
+        try:
             await ac.chat.completions.create(
                 model=chain[0],
                 messages=[{"role": "user", "content": "嗯"}],
@@ -1193,8 +1198,10 @@ async def warm_llm_connection() -> None:
                 temperature=0,
                 timeout=8,
             )
-    except Exception:
-        pass
+        except Exception:
+            pass
+
+    await asyncio.gather(_models(), _one_token())
 
 
 async def warm_elevenlabs_http() -> None:

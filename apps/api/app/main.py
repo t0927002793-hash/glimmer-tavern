@@ -143,7 +143,14 @@ async def lifespan(_app: FastAPI):
     if settings.demo_mode:
         log.warning("DEMO_MODE 已啟用：分析為示範資料，付款截圖一律轉人工")
     task = asyncio.create_task(_purge_loop())
+    # 服務啟動即預熱 LLM 與 ElevenLabs 對外連線，部署後第一通電話也不必付冷連線成本
+    startup_warm = [
+        asyncio.create_task(ai.warm_llm_connection()),
+        asyncio.create_task(ai.warm_elevenlabs_http()),
+    ]
     yield
+    for t in startup_warm:
+        t.cancel()
     task.cancel()
 
 
