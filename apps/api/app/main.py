@@ -55,21 +55,29 @@ from .ledger import (
 from .security import (
     ADMIN_COOKIE,
     ADMIN_TTL,
+    ANON_COOKIE,
     authorized_order,
     client_ip,
+    consume_dual_daily_quota,
     consume_free_trial_quota,
     consume_ip_daily_quota,
     create_admin_session,
     current_order,
+    extract_client_ip,
+    get_dual_daily_count,
     get_ip_daily_count,
+    get_or_issue_anon_id,
     limiter,
+    refund_dual_daily_quota,
     refund_free_trial_quota,
     refund_ip_daily_quota,
     read_image,
     require_admin,
+    set_anon_cookie,
     sha256_hex,
     signed_audio_url,
     signed_lounge_audio_url,
+    verify_anon_cookie_value,
     verify_line_id_token,
     verify_signed,
 )
@@ -1222,10 +1230,12 @@ def _set_pass_cookie(response: Response, code: str, request: Request) -> None:
 
 
 @app.get("/api/v1/lounge/status")
-def lounge_status(request: Request, db: Session = Depends(get_db)):
+def lounge_status(request: Request, response: Response, db: Session = Depends(get_db)):
     ip = client_ip(request)
+    anon_id, new_anon_cookie = get_or_issue_anon_id(request)
+    set_anon_cookie(response, new_anon_cookie, secure=(request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"))
     limit = settings.lounge_free_messages_per_ip_per_day
-    used = get_ip_daily_count(db, "lounge", ip)
+    used = get_dual_daily_count(db, "lounge", ip, anon_id)
     has_active_pass = False
     active_code = ""
     is_permanent = False
@@ -1266,7 +1276,9 @@ def lounge_get_memory(
 
 
 @app.post("/api/v1/lounge/greeting")
-def lounge_greeting(body: LoungeGreetingRequest, request: Request, db: Session = Depends(get_db)):
+def lounge_greeting(body: LoungeGreetingRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    _, new_anon_cookie = get_or_issue_anon_id(request)
+    set_anon_cookie(response, new_anon_cookie, secure=(request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"))
     effective_pass, _ = _extract_pass_code(body.pass_code, request)
     return memory_engine.generate_returning_greeting(
         db, visitor_id=body.visitor_id, role=body.role, pass_code=effective_pass
@@ -1458,6 +1470,7 @@ def lounge_chat_endpoint(
     body: LoungeChatRequest,
     background_tasks: BackgroundTasks,
     request: Request,
+    response: Response,
     db: Session = Depends(get_db),
 ):
     message = body.message.strip()
@@ -1467,9 +1480,12 @@ def lounge_chat_endpoint(
         raise HTTPException(400, "單則訊息請控制在 500 字以內")
 
     ip = client_ip(request)
+    anon_id, new_anon_cookie = get_or_issue_anon_id(request)
+    set_anon_cookie(response, new_anon_cookie, secure=(request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"))
     limit = settings.lounge_free_messages_per_ip_per_day
     unlocked_by_pass = False
-    quota_key: tuple[str, str] | None = None
+    quota_keys: list[tuple[str, str]] = []
+    voice_free_quota_keys: list[tuple[str, str]] = []
     msg_index = 0
 
     effective_pass, is_explicit_pass = _extract_pass_code(body.pass_code, request)
@@ -1490,16 +1506,31 @@ def lounge_chat_endpoint(
                 effective_pass = ""
 
     if not unlocked_by_pass:
+        # 免費語音通話必須先驗 2 句語音上限，未通過直接回 402，嚴禁預扣文字試聊額度或空打 LLM
+        if body.voice_call:
+            free_call_detail = {
+                "message": "免費語音通話體驗已達 2 句上限，升級 NT$599 七日數位陪伴通行證即可每日暢享深夜語音電話！",
+                "paywall_required": True,
+                "free_limit": 2,
+                "used_count": 2,
+            }
+            voice_free_quota_keys, _ = consume_dual_daily_quota(
+                db, "lounge_call_free", ip, anon_id, 2, status_code=402, detail=free_call_detail
+            )
         paywall_detail = {
             "message": f"今日 {limit} 句免費試聊已用完，升級 NT$599 七日數位陪伴通行證即可無限暢聊微醺包廂！",
             "paywall_required": True,
             "free_limit": limit,
             "used_count": limit,
         }
-        ip_hash, usage_date, msg_index = consume_ip_daily_quota(
-            db, "lounge", ip, limit, status_code=402, detail=paywall_detail
-        )
-        quota_key = (ip_hash, usage_date)
+        try:
+            quota_keys, msg_index = consume_dual_daily_quota(
+                db, "lounge", ip, anon_id, limit, status_code=402, detail=paywall_detail
+            )
+        except HTTPException:
+            if voice_free_quota_keys:
+                refund_dual_daily_quota(db, voice_free_quota_keys)
+            raise
 
     vid = body.visitor_id.strip()[:80]
     pcode = effective_pass if unlocked_by_pass else ""
@@ -1540,11 +1571,13 @@ def lounge_chat_endpoint(
             except (ValueError, TypeError):
                 reply = ai.lounge_chat(body.role, message, history_payload, body.target_sample.strip())
     except Exception:
-        if quota_key is not None:
-            refund_ip_daily_quota(db, *quota_key)
+        if quota_keys:
+            refund_dual_daily_quota(db, quota_keys)
+        if voice_free_quota_keys:
+            refund_dual_daily_quota(db, voice_free_quota_keys)
         raise
 
-    # 語音通話模式防刷爆安全閥：免費訪客每日最多 2 句語音通話體驗；已付費通行證每日最多 30 句動態語音，超過或低於 15,000 點自動切預錄百搭彩蛋
+    # 語音通話模式防刷爆安全閥：免費訪客每日最多 2 句語音通話體驗（已於前置階段扣驗，402 不誤扣文字額度）；已付費通行證每日最多 30 句動態語音，超過或低於 15,000 點自動切預錄百搭彩蛋
     voice_call_allowed = False
     voice_call_force_preset = False
     if body.voice_call:
@@ -1557,13 +1590,6 @@ def lounge_chat_endpoint(
                 voice_call_allowed = True
                 voice_call_force_preset = True
         else:
-            free_call_detail = {
-                "message": "免費語音通話體驗已達 2 句上限，升級 NT$599 七日數位陪伴通行證即可每日暢享深夜語音電話！",
-                "paywall_required": True,
-                "free_limit": 2,
-                "used_count": 2,
-            }
-            consume_ip_daily_quota(db, "lounge_call_free", ip, 2, status_code=402, detail=free_call_detail)
             voice_call_allowed = True
 
     pass_voice_quota_exhausted = False
@@ -1584,7 +1610,7 @@ def lounge_chat_endpoint(
         voice = role_spec["voice"]
         role_gender = role_spec.get("gender", "female")
         short_script = reply.replace("【吧檯教練小提示】", "，").strip()[:95]
-        visitor_key = quota_key[0] if quota_key is not None else ip
+        visitor_key = quota_keys[0][0] if quota_keys else ip
         try:
             cache_voice = ai._resolve_elevenlabs_voice_id(voice=voice, gender=role_gender, role=body.role)
         except TypeError:
@@ -1899,17 +1925,13 @@ def lounge_filler_clip(role: Literal["bartender", "listener", "crush_sim"], idx:
 
 
 def _ws_client_ip(ws: WebSocket) -> str:
-    xff = ws.headers.get("x-forwarded-for", "")
-    if xff:
-        first = xff.split(",")[0].strip()
-        if first:
-            return first
-    return (ws.client.host if ws.client else None) or "127.0.0.1"
+    return extract_client_ip(ws.headers, ws.client.host if ws.client else None)
 
 
 def _ws_precheck_turn(
     *,
     ip: str,
+    anon_id: str | None = None,
     role: str,
     pass_code: str,
     strict_pass: bool = True,
@@ -1935,19 +1957,6 @@ def _ws_precheck_turn(
                     pcode = active.code
                 except HTTPException:
                     pass
-        if not unlocked_by_pass:
-            limit = settings.lounge_free_messages_per_ip_per_day
-            paywall_detail = {
-                "message": f"今日 {limit} 句免費試聊已用完，升級 NT$599 七日數位陪伴通行證即可無限暢聊微醺包廂！",
-                "paywall_required": True,
-                "free_limit": limit,
-                "used_count": limit,
-            }
-            _, _, msg_index = consume_ip_daily_quota(
-                db, "lounge", ip, limit, status_code=402, detail=paywall_detail
-            )
-            remaining_free = max(0, limit - msg_index)
-
         voice_call_allowed = True
         voice_quota_exhausted = False
         if unlocked_by_pass:
@@ -1960,13 +1969,31 @@ def _ws_precheck_turn(
                     voice_quota_exhausted = True
                     voice_call_allowed = False
         else:
+            # 先驗 2 句免費語音上限，再扣文字試聊額度；若文字額度已滿則退還語音額度，嚴禁 402 誤扣
             free_call_detail = {
                 "message": "免費語音通話體驗已達 2 句上限，升級 NT$599 七日數位陪伴通行證即可每日暢享深夜語音電話！",
                 "paywall_required": True,
                 "free_limit": 2,
                 "used_count": 2,
             }
-            consume_ip_daily_quota(db, "lounge_call_free", ip, 2, status_code=402, detail=free_call_detail)
+            voice_free_keys, _ = consume_dual_daily_quota(
+                db, "lounge_call_free", ip, anon_id, 2, status_code=402, detail=free_call_detail
+            )
+            limit = settings.lounge_free_messages_per_ip_per_day
+            paywall_detail = {
+                "message": f"今日 {limit} 句免費試聊已用完，升級 NT$599 七日數位陪伴通行證即可無限暢聊微醺包廂！",
+                "paywall_required": True,
+                "free_limit": limit,
+                "used_count": limit,
+            }
+            try:
+                _, msg_index = consume_dual_daily_quota(
+                    db, "lounge", ip, anon_id, limit, status_code=402, detail=paywall_detail
+                )
+            except HTTPException:
+                refund_dual_daily_quota(db, voice_free_keys)
+                raise
+            remaining_free = max(0, limit - msg_index)
 
         vid = visitor_id.strip()[:80]
         mem_key = f"{vid}|{pcode}|{role}"
@@ -2078,6 +2105,7 @@ async def lounge_ws_call(ws: WebSocket):
     """
     await ws.accept()
     ip = _ws_client_ip(ws)
+    ws_anon_id = verify_anon_cookie_value(ws.cookies.get(ANON_COOKIE))
     ws_fallback_pass, ws_fallback_explicit = _extract_pass_code("", ws)
     active_task: asyncio.Task | None = None
     active_cancel: asyncio.Event | None = None
@@ -2146,6 +2174,7 @@ async def lounge_ws_call(ws: WebSocket):
             ctx = await asyncio.to_thread(
                 _ws_precheck_turn,
                 ip=ip,
+                anon_id=ws_anon_id,
                 role=role,
                 pass_code=pass_code,
                 strict_pass=strict_pass,

@@ -3,13 +3,14 @@
 import hashlib
 import hmac
 import io
+import ipaddress
 import secrets
 import threading
 import time
 from collections import defaultdict, deque
 
 import httpx
-from fastapi import Depends, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, Header, HTTPException, Request, Response, UploadFile
 from zoneinfo import ZoneInfo
 
 from PIL import Image
@@ -27,6 +28,8 @@ MAX_IMAGE_PIXELS = 40_000_000
 IMAGE_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 ADMIN_COOKIE = "glimmer_admin"
 ADMIN_TTL = 12 * 3600
+ANON_COOKIE = "glimmer_anon_id"
+ANON_TTL = 365 * 24 * 3600
 AUDIO_URL_TTL = 6 * 3600
 _decode_lock = threading.Lock()
 
@@ -119,17 +122,105 @@ class RateLimiter:
 limiter = RateLimiter()
 
 
-def client_ip(request: Request) -> str:
-    # Render 前方的 Cloudflare 會提供 cf-connecting-ip；單一容器內 Next.js 代理會轉發 X-Forwarded-For。
-    # 非 Render 環境不信任代理標頭，防止偽造繞過限流。
+def _normalize_ip(raw: str | None) -> str:
+    s = (raw or "").strip()
+    if s.startswith("::ffff:"):
+        s = s[7:]
+    return s
+
+
+def _is_loopback_ip(raw: str | None) -> bool:
+    clean = _normalize_ip(raw)
+    if not clean:
+        return False
+    if clean in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(clean).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_private_or_internal_ip(raw: str | None) -> bool:
+    clean = _normalize_ip(raw)
+    if not clean:
+        return True
+    try:
+        addr = ipaddress.ip_address(clean)
+        return addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved
+    except ValueError:
+        return True
+
+
+def extract_client_ip(headers, client_host: str | None) -> str:
+    """HTTP 與 WebSocket 共用的防偽造客戶端 IP 解析。
+    - 非 Render 環境一律不信任代理標頭（防止 X-Forwarded-For 偽造）。
+    - Render 環境優先信任本機 render-proxy.mjs 覆寫的 x-glimmer-real-ip（僅限 loopback 來路）、
+      Cloudflare cf-connecting-ip / true-client-ip / x-render-client-ip，
+      否則從 X-Forwarded-For 由右往左取最右側非內網 IP（忽略攻擊者在最左側塞入的偽造 IP）。
+    """
+    host = _normalize_ip(client_host)
     if settings.on_render:
-        if ip := request.headers.get("cf-connecting-ip"):
-            return ip.strip()
-        if xff := request.headers.get("x-forwarded-for"):
-            first = xff.split(",")[0].strip()
-            if first:
-                return first
-    return request.client.host if request.client else "unknown"
+        if _is_loopback_ip(host):
+            if proxy_ip := _normalize_ip(headers.get("x-glimmer-real-ip")):
+                return proxy_ip
+        for hdr in ("cf-connecting-ip", "true-client-ip", "x-render-client-ip"):
+            if ip := _normalize_ip(headers.get(hdr)):
+                return ip
+        if xff := headers.get("x-forwarded-for"):
+            parts = [_normalize_ip(p) for p in xff.split(",") if _normalize_ip(p)]
+            for candidate in reversed(parts):
+                if not _is_private_or_internal_ip(candidate):
+                    return candidate
+            if parts:
+                return parts[-1]
+    return host or "unknown"
+
+
+def client_ip(request: Request) -> str:
+    return extract_client_ip(request.headers, request.client.host if request.client else None)
+
+
+def make_anon_cookie_value() -> str:
+    anon_id = secrets.token_hex(16)
+    sig = sign(f"anon:{anon_id}")[:32]
+    return f"{anon_id}.{sig}"
+
+
+def verify_anon_cookie_value(raw: str | None) -> str | None:
+    if not raw or "." not in raw:
+        return None
+    anon_id, sig = raw.strip().split(".", 1)
+    if len(anon_id) < 16 or len(anon_id) > 64 or not anon_id.isalnum():
+        return None
+    expected = sign(f"anon:{anon_id}")[:32]
+    if not hmac.compare_digest(expected.encode(), sig.encode()):
+        return None
+    return anon_id
+
+
+def get_or_issue_anon_id(conn) -> tuple[str, str | None]:
+    """讀取已簽章的 HttpOnly 匿名裝置 Cookie；若無效或缺少則簽發一組新值。"""
+    raw = conn.cookies.get(ANON_COOKIE) if hasattr(conn, "cookies") else None
+    verified = verify_anon_cookie_value(raw)
+    if verified:
+        return verified, None
+    new_val = make_anon_cookie_value()
+    return new_val.split(".", 1)[0], new_val
+
+
+def set_anon_cookie(response: Response, cookie_value: str | None, *, secure: bool | None = None) -> None:
+    if not cookie_value:
+        return
+    response.set_cookie(
+        key=ANON_COOKIE,
+        value=cookie_value,
+        max_age=ANON_TTL,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=settings.on_render if secure is None else secure,
+    )
 
 
 def get_ip_daily_count(db: Session, namespace: str, ip: str) -> int:
@@ -192,6 +283,48 @@ def refund_ip_daily_quota(db: Session, ip_hash: str, usage_date: str) -> None:
         .values(count=IpDailyUsage.count - 1, updated_at=utcnow())
     )
     db.commit()
+
+
+def get_dual_daily_count(db: Session, namespace: str, ip: str, anon_id: str | None = None) -> int:
+    ip_cnt = get_ip_daily_count(db, namespace, ip)
+    if not anon_id:
+        return ip_cnt
+    anon_cnt = get_ip_daily_count(db, f"{namespace}_anon", anon_id)
+    return max(ip_cnt, anon_cnt)
+
+
+def consume_dual_daily_quota(
+    db: Session,
+    namespace: str,
+    ip: str,
+    anon_id: str | None,
+    limit: int,
+    *,
+    status_code: int = 429,
+    detail: str | dict = "今日使用次數已達上限",
+) -> tuple[list[tuple[str, str]], int]:
+    """同時對受信任 IP 與已簽章 HttpOnly 裝置 Cookie 計次，任一達上限即擋下且不留下半扣殘留。"""
+    ip_hash, usage_date, ip_count = consume_ip_daily_quota(
+        db, namespace, ip, limit, status_code=status_code, detail=detail
+    )
+    keys: list[tuple[str, str]] = [(ip_hash, usage_date)]
+    effective_count = ip_count
+    if anon_id:
+        try:
+            a_hash, a_date, a_count = consume_ip_daily_quota(
+                db, f"{namespace}_anon", anon_id, limit, status_code=status_code, detail=detail
+            )
+            keys.append((a_hash, a_date))
+            effective_count = max(effective_count, a_count)
+        except HTTPException:
+            refund_ip_daily_quota(db, ip_hash, usage_date)
+            raise
+    return keys, effective_count
+
+
+def refund_dual_daily_quota(db: Session, keys: list[tuple[str, str]]) -> None:
+    for ip_hash, usage_date in keys:
+        refund_ip_daily_quota(db, ip_hash, usage_date)
 
 
 def consume_free_trial_quota(db: Session, ip: str, limit: int) -> tuple[str, str]:

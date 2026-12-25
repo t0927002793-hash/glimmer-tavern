@@ -107,6 +107,7 @@ def test_lounge_third_message_sha256_cache_avoids_duplicate_tts(client, monkeypa
     assert elevenlabs_quota.get_daily_free_lounge_tts_count() == 1
 
     # Visitor 2 gets identical reply text on message 3 -> hits SHA-256 cache, 0 extra TTS calls!
+    client.cookies.clear()
     monkeypatch.setattr(main, "client_ip", lambda _req: "10.0.0.2")
     for i in range(3):
         r = client.post("/api/v1/lounge/chat", json={"role": "listener", "message": f"hello {i}"})
