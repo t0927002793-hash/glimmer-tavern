@@ -1171,15 +1171,73 @@ class LoungeGreetingRequest(BaseModel):
     pass_code: str = ""
 
 
+PASS_COOKIE_NAME = "glimmer_pass"
+PASS_COOKIE_MAX_AGE = 365 * 24 * 3600
+
+
+def _extract_pass_code(explicit: str, req_or_ws: Request | WebSocket) -> tuple[str, bool]:
+    """依序從明確欄位、X-Pass-Code Header、Query 參數、glimmer_pass Cookie 讀取通行碼。
+    回傳 (normalized_code, is_explicit)。
+    """
+    cleaned = (explicit or "").strip().upper()[:40]
+    if cleaned:
+        return cleaned, True
+    hdr = (req_or_ws.headers.get("x-pass-code") or "").strip().upper()[:40]
+    if hdr:
+        return hdr, True
+    qp = (
+        req_or_ws.query_params.get("pass_code")
+        or req_or_ws.query_params.get("pass")
+        or ""
+    ).strip().upper()[:40]
+    if qp:
+        return qp, True
+    ck = (req_or_ws.cookies.get(PASS_COOKIE_NAME) or "").strip().upper()[:40]
+    if ck:
+        return ck, False
+    return "", False
+
+
+def _set_pass_cookie(response: Response, code: str, request: Request) -> None:
+    is_https = (
+        request.url.scheme == "https"
+        or (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower() == "https"
+    )
+    response.set_cookie(
+        key=PASS_COOKIE_NAME,
+        value=code.strip().upper(),
+        max_age=PASS_COOKIE_MAX_AGE,
+        path="/",
+        samesite="lax",
+        secure=is_https,
+        httponly=False,
+    )
+
+
 @app.get("/api/v1/lounge/status")
 def lounge_status(request: Request, db: Session = Depends(get_db)):
     ip = client_ip(request)
     limit = settings.lounge_free_messages_per_ip_per_day
     used = get_ip_daily_count(db, "lounge", ip)
+    has_active_pass = False
+    active_code = ""
+    is_permanent = False
+    candidate, _ = _extract_pass_code("", request)
+    if candidate:
+        try:
+            active = verify_active_pass(db, candidate)
+            has_active_pass = True
+            active_code = active.code
+            is_permanent = bool(_manual_meta(db, active.code).get("is_permanent"))
+        except HTTPException:
+            pass
     return {
         "free_limit": limit,
         "used_count": used,
         "remaining_free": max(0, limit - used),
+        "has_active_pass": has_active_pass,
+        "pass_code": active_code,
+        "is_permanent": is_permanent,
         "roles": [
             {"id": spec["id"], "name": spec["name"], "subtitle": spec["subtitle"]}
             for spec in ai.LOUNGE_ROLES.values()
@@ -1189,19 +1247,22 @@ def lounge_status(request: Request, db: Session = Depends(get_db)):
 
 @app.get("/api/v1/lounge/memory")
 def lounge_get_memory(
+    request: Request,
     visitor_id: str = "",
     role: Literal["bartender", "listener", "crush_sim"] = "bartender",
     pass_code: str = "",
     db: Session = Depends(get_db),
 ):
-    mem = memory_engine.get_memory(db, visitor_id=visitor_id, role=role, pass_code=pass_code)
+    effective_pass, _ = _extract_pass_code(pass_code, request)
+    mem = memory_engine.get_memory(db, visitor_id=visitor_id, role=role, pass_code=effective_pass)
     return memory_engine.serialize_memory(mem, role)
 
 
 @app.post("/api/v1/lounge/greeting")
-def lounge_greeting(body: LoungeGreetingRequest, db: Session = Depends(get_db)):
+def lounge_greeting(body: LoungeGreetingRequest, request: Request, db: Session = Depends(get_db)):
+    effective_pass, _ = _extract_pass_code(body.pass_code, request)
     return memory_engine.generate_returning_greeting(
-        db, visitor_id=body.visitor_id, role=body.role, pass_code=body.pass_code
+        db, visitor_id=body.visitor_id, role=body.role, pass_code=effective_pass
     )
 
 
@@ -1363,11 +1424,18 @@ def admin_list_manual_passes(db: Session = Depends(get_db)):
     return {"items": items}
 
 @app.post("/api/v1/lounge/verify-pass")
-def lounge_verify_pass(body: LoungePassVerifyRequest, request: Request, db: Session = Depends(get_db)):
+@app.post("/api/v1/pass/verify")
+def lounge_verify_pass(
+    body: LoungePassVerifyRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
     limiter.hit(f"pass:{client_ip(request)}", 60, 3600, "嘗試次數過多，請稍後再試")
     active = verify_active_pass(db, body.pass_code)
     if body.visitor_id.strip():
         memory_engine.link_visitor_memory_to_pass(db, body.visitor_id, active.code)
+    _set_pass_cookie(response, active.code, request)
     meta = _manual_meta(db, active.code)
     return {
         "valid": True,
@@ -1397,12 +1465,24 @@ def lounge_chat_endpoint(
     quota_key: tuple[str, str] | None = None
     msg_index = 0
 
-    if body.pass_code.strip():
-        limiter.hit(f"pass:{ip}", 60, 3600, "嘗試次數過多，請稍後再試")
-        verify_active_pass(db, body.pass_code)
-        unlocked_by_pass = True
-        msg_index = len([t for t in body.history if t.role == "user"]) + 1
-    else:
+    effective_pass, is_explicit_pass = _extract_pass_code(body.pass_code, request)
+    if effective_pass:
+        if is_explicit_pass:
+            limiter.hit(f"pass:{ip}", 60, 3600, "嘗試次數過多，請稍後再試")
+            active_pass = verify_active_pass(db, effective_pass)
+            unlocked_by_pass = True
+            effective_pass = active_pass.code
+            msg_index = len([t for t in body.history if t.role == "user"]) + 1
+        else:
+            try:
+                active_pass = verify_active_pass(db, effective_pass)
+                unlocked_by_pass = True
+                effective_pass = active_pass.code
+                msg_index = len([t for t in body.history if t.role == "user"]) + 1
+            except HTTPException:
+                effective_pass = ""
+
+    if not unlocked_by_pass:
         paywall_detail = {
             "message": f"今日 {limit} 句免費試聊已用完，升級 NT$599 七日數位陪伴通行證即可無限暢聊微醺包廂！",
             "paywall_required": True,
@@ -1415,7 +1495,7 @@ def lounge_chat_endpoint(
         quota_key = (ip_hash, usage_date)
 
     vid = body.visitor_id.strip()[:80]
-    pcode = body.pass_code.strip().upper()[:40] if unlocked_by_pass else ""
+    pcode = effective_pass if unlocked_by_pass else ""
     mem = (
         memory_engine.get_or_create_memory(db, visitor_id=vid or pcode, role=body.role, pass_code=pcode)
         if (vid or pcode)
@@ -1825,6 +1905,7 @@ def _ws_precheck_turn(
     ip: str,
     role: str,
     pass_code: str,
+    strict_pass: bool = True,
     visitor_id: str,
     history: list[dict[str, str]],
 ) -> dict:
@@ -1835,10 +1916,18 @@ def _ws_precheck_turn(
         pcode = ""
         remaining_free: int | None = None
         if pass_code.strip():
-            verify_active_pass(db, pass_code)
-            unlocked_by_pass = True
-            pcode = pass_code.strip().upper()[:40]
-        else:
+            if strict_pass:
+                active = verify_active_pass(db, pass_code)
+                unlocked_by_pass = True
+                pcode = active.code
+            else:
+                try:
+                    active = verify_active_pass(db, pass_code)
+                    unlocked_by_pass = True
+                    pcode = active.code
+                except HTTPException:
+                    pass
+        if not unlocked_by_pass:
             limit = settings.lounge_free_messages_per_ip_per_day
             paywall_detail = {
                 "message": f"今日 {limit} 句免費試聊已用完，升級 NT$599 七日數位陪伴通行證即可無限暢聊微醺包廂！",
@@ -1948,6 +2037,7 @@ async def lounge_ws_call(ws: WebSocket):
     """
     await ws.accept()
     ip = _ws_client_ip(ws)
+    ws_fallback_pass, ws_fallback_explicit = _extract_pass_code("", ws)
     active_task: asyncio.Task | None = None
     active_cancel: asyncio.Event | None = None
 
@@ -1979,7 +2069,9 @@ async def lounge_ws_call(ws: WebSocket):
             for t in raw_history[-10:]
             if isinstance(t, dict)
         ]
-        pass_code = str(payload.get("pass_code") or "")
+        explicit_pass = str(payload.get("pass_code") or "").strip().upper()[:40]
+        pass_code = explicit_pass or ws_fallback_pass
+        strict_pass = bool(explicit_pass) or (bool(ws_fallback_pass) and ws_fallback_explicit)
         visitor_id = str(payload.get("visitor_id") or "")
         target_sample = str(payload.get("target_sample") or "").strip()
 
@@ -1989,6 +2081,7 @@ async def lounge_ws_call(ws: WebSocket):
                 ip=ip,
                 role=role,
                 pass_code=pass_code,
+                strict_pass=strict_pass,
                 visitor_id=visitor_id,
                 history=history,
             )

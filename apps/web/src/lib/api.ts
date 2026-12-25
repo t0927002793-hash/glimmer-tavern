@@ -66,7 +66,7 @@ export async function api<T>(path: string, init: RequestInit = {}, token?: strin
   if (typeof init.body === "string") headers.set("Content-Type", "application/json");
   let response: Response;
   try {
-    response = await fetch("/api/v1" + path, { ...init, headers });
+    response = await fetch("/api/v1" + path, { credentials: "include", ...init, headers });
   } catch {
     throw new ApiError("網路連線不穩，請確認後再試一次", 0);
   }

@@ -31,6 +31,9 @@ type LoungeStatus = {
   free_limit: number;
   used_count: number;
   remaining_free: number;
+  has_active_pass?: boolean;
+  pass_code?: string;
+  is_permanent?: boolean;
 };
 
 type LoungeChatResponse = {
@@ -105,6 +108,37 @@ const SILENT_WAV =
   "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAAA";
 
 const PASS_STORAGE_KEY = "glimmer_lounge_pass_code";
+const PASS_COOKIE_NAME = "glimmer_pass";
+
+function readPassCookie(): string {
+  if (typeof document === "undefined") return "";
+  try {
+    const parts = document.cookie ? document.cookie.split(";") : [];
+    for (const part of parts) {
+      const idx = part.indexOf("=");
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      if (k === PASS_COOKIE_NAME) {
+        return decodeURIComponent(part.slice(idx + 1).trim()).trim().toUpperCase();
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return "";
+}
+
+function writePassCookie(code: string): void {
+  if (typeof document === "undefined") return;
+  const cleaned = code.trim().toUpperCase();
+  if (!cleaned) return;
+  try {
+    const secure = window.location.protocol === "https:" ? "; Secure" : "";
+    document.cookie = `${PASS_COOKIE_NAME}=${encodeURIComponent(cleaned)}; Max-Age=31536000; Path=/; SameSite=Lax${secure}`;
+  } catch {
+    /* ignore */
+  }
+}
 const VISITOR_STORAGE_KEY = "glimmer_visitor_id";
 const WAVE_BARS = [30, 58, 42, 86, 52, 92, 38, 76, 64, 88, 46, 70, 36, 80, 54, 44, 68, 38];
 
@@ -162,14 +196,16 @@ export function LoungeClient() {
   const [memoryToast, setMemoryToast] = useState("");
   const [memoryPulse, setMemoryPulse] = useState(false);
 
-  // Full-screen Voice Call state
-  const [callOpen, setCallOpen] = useState(autoOpenCall);
+  // Full-screen Voice Call state (純通話模式，嚴禁出現打字框)
+  const [callOpen, setCallOpen] = useState(false);
+  const [inAppModalOpen, setInAppModalOpen] = useState(false);
+  const [copiedUrlToast, setCopiedUrlToast] = useState(false);
+  const [callMuted, setCallMuted] = useState(false);
   const [callSeconds, setCallSeconds] = useState(0);
   const [callCaptionsOn, setCallCaptionsOn] = useState(true);
   const [callCaption, setCallCaption] = useState("");
   const [callListening, setCallListening] = useState(false);
   const [callBusy, setCallBusy] = useState(false);
-  const [callInput, setCallInput] = useState("");
   const [callPaywallMsg, setCallPaywallMsg] = useState("");
   const [callTurns, setCallTurns] = useState(0);
 
@@ -183,13 +219,24 @@ export function LoungeClient() {
   const callAudioRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const recognitionRef = useRef<unknown>(null);
-  const [callTextOnly, setCallTextOnly] = useState(false);
   const [callTapToPlayUrl, setCallTapToPlayUrl] = useState("");
   const [vipToast, setVipToast] = useState("");
   const [voiceQuotaNotice, setVoiceQuotaNotice] = useState("");
   const [callSpeaking, setCallSpeaking] = useState(false);
   const [callInterimText, setCallInterimText] = useState("");
   const [callWsReady, setCallWsReady] = useState(false);
+
+  // Refs 避免語音通話閉包讀到過期 passCode／狀態
+  const passCodeRef = useRef<string>(urlPassParam);
+  const visitorIdRef = useRef<string>("");
+  const activeRoleRef = useRef<RoleId>(initialRole);
+  const callOpenRef = useRef<boolean>(false);
+  const callMutedRef = useRef<boolean>(false);
+  const callSpeakingRef = useRef<boolean>(false);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const vadIntervalRef = useRef<number | null>(null);
+  const recRestartTimerRef = useRef<number | null>(null);
+  const sendVoiceCallTurnRef = useRef<(spokenText: string) => Promise<void>>(async () => {});
 
   const wsRef = useRef<WebSocket | null>(null);
   const wsPingRef = useRef<number | null>(null);
@@ -217,22 +264,96 @@ export function LoungeClient() {
         ? 39
         : Math.min(39, 15 + userTurnCount * 6);
 
-  useEffect(() => {
-    const vid = getOrCreateVisitorId();
-    setVisitorId(vid);
-    let savedPass = "";
+  function getActivePassCode(): string {
+    if (passCodeRef.current) return passCodeRef.current;
     try {
-      const saved = window.localStorage.getItem(PASS_STORAGE_KEY);
+      const saved = (window.localStorage.getItem(PASS_STORAGE_KEY) || "").trim().toUpperCase();
       if (saved) {
-        savedPass = saved;
-        setPassCode(saved);
-        setPassInput(saved);
+        passCodeRef.current = saved;
+        return saved;
       }
     } catch {
       /* ignore */
     }
+    const ck = readPassCookie();
+    if (ck) {
+      passCodeRef.current = ck;
+      return ck;
+    }
+    return "";
+  }
+
+  function persistPassCode(code: string) {
+    const normalized = code.trim().toUpperCase();
+    if (!normalized) return;
+    passCodeRef.current = normalized;
+    setPassCode(normalized);
+    setPassInput(normalized);
+    setShowCliffhangerLock(false);
+    setCallPaywallMsg("");
+    writePassCookie(normalized);
+    try {
+      window.localStorage.setItem(PASS_STORAGE_KEY, normalized);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  useEffect(() => {
+    passCodeRef.current = passCode || passCodeRef.current;
+  }, [passCode]);
+
+  useEffect(() => {
+    visitorIdRef.current = visitorId;
+  }, [visitorId]);
+
+  useEffect(() => {
+    activeRoleRef.current = activeRole;
+  }, [activeRole]);
+
+  useEffect(() => {
+    callOpenRef.current = callOpen;
+  }, [callOpen]);
+
+  useEffect(() => {
+    callMutedRef.current = callMuted;
+  }, [callMuted]);
+
+  useEffect(() => {
+    callSpeakingRef.current = callSpeaking;
+  }, [callSpeaking]);
+
+  // 進入純通話模式或內建瀏覽器引導視窗時，自動隱藏右下角懸浮「客服小幫手」
+  useEffect(() => {
+    const overlayActive = callOpen || inAppModalOpen;
+    document.body.dataset.voiceCallOpen = overlayActive ? "true" : "false";
+    window.dispatchEvent(new CustomEvent("glimmer:voice-call-state", { detail: { open: overlayActive } }));
+    return () => {
+      document.body.dataset.voiceCallOpen = "false";
+      window.dispatchEvent(new CustomEvent("glimmer:voice-call-state", { detail: { open: false } }));
+    };
+  }, [callOpen, inAppModalOpen]);
+
+  useEffect(() => {
+    const vid = getOrCreateVisitorId();
+    setVisitorId(vid);
+    visitorIdRef.current = vid;
+    let savedPass = "";
+    try {
+      savedPass = (window.localStorage.getItem(PASS_STORAGE_KEY) || "").trim().toUpperCase();
+    } catch {
+      /* ignore */
+    }
+    if (!savedPass) {
+      savedPass = readPassCookie();
+    }
+    if (savedPass) {
+      persistPassCode(savedPass);
+    }
     if (urlPassParam) {
-      // 一鍵入座連結：自動驗證並綁定，隨即把 pass 從網址列移除，避免截圖外洩
+      // 一鍵入座連結：立刻寫入 localStorage＋Cookie 並驗證綁定，再把 pass 從網址列移除
+      persistPassCode(urlPassParam);
+      savedPass = urlPassParam;
       try {
         const url = new URL(window.location.href);
         url.searchParams.delete("pass");
@@ -246,16 +367,8 @@ export function LoungeClient() {
         body: JSON.stringify({ pass_code: urlPassParam, visitor_id: vid }),
       })
         .then((res) => {
-          setPassCode(res.code);
-          setPassInput(res.code);
-          setShowCliffhangerLock(false);
-          setCallPaywallMsg("");
+          persistPassCode(res.code);
           setVipToast(res.is_permanent ? "♾️ 歡迎回來，VIP 黑卡已為你開好包廂" : "🔑 專屬包廂已為你開好，記憶會一直延續");
-          try {
-            window.localStorage.setItem(PASS_STORAGE_KEY, res.code);
-          } catch {
-            /* ignore */
-          }
         })
         .catch((reason) => setPassNotice(errorText(reason)));
     }
@@ -263,9 +376,20 @@ export function LoungeClient() {
       .then((res) => {
         setFreeLimit(res.free_limit);
         setRemainingFree(res.remaining_free);
-        if (res.remaining_free <= 0 && !savedPass) setShowCliffhangerLock(true);
+        if (res.has_active_pass && res.pass_code) {
+          persistPassCode(res.pass_code);
+        } else if (res.remaining_free <= 0 && !savedPass) {
+          setShowCliffhangerLock(true);
+        }
       })
       .catch(() => {});
+    if (autoOpenCall) {
+      if (detectInAppOrNoMic()) {
+        setInAppModalOpen(true);
+      } else {
+        setCallOpen(true);
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -534,7 +658,9 @@ export function LoungeClient() {
       if (closedByUser) return;
       try {
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(`${proto}//${window.location.host}/api/v1/lounge/ws-call`);
+        const activePass = getActivePassCode();
+        const wsQuery = activePass ? `?pass_code=${encodeURIComponent(activePass)}` : "";
+        const ws = new WebSocket(`${proto}//${window.location.host}/api/v1/lounge/ws-call${wsQuery}`);
         wsRef.current = ws;
 
         ws.onopen = () => {
@@ -643,10 +769,12 @@ export function LoungeClient() {
   async function sendVoiceCallTurn(spokenText: string) {
     const text = spokenText.trim();
     if (!text) return;
+    const effectivePass = getActivePassCode();
+    const effectiveVid = visitorIdRef.current || visitorId;
+    const effectiveRole = activeRoleRef.current || activeRole;
     stopAllCallAudio(true);
     setCallPaywallMsg("");
     setCallBusy(true);
-    setCallInput("");
     setCallInterimText("");
     interimTextRef.current = "";
     gotFirstAudioRef.current = false;
@@ -672,11 +800,11 @@ export function LoungeClient() {
         JSON.stringify({
           type: "turn",
           turn_id: turnId,
-          role: activeRole,
+          role: effectiveRole,
           message: text,
           history: historyPayload.slice(0, -1),
-          pass_code: passCode,
-          visitor_id: visitorId,
+          pass_code: effectivePass,
+          visitor_id: effectiveVid,
         }),
       );
       return;
@@ -687,11 +815,11 @@ export function LoungeClient() {
       const res = await api<LoungeChatResponse>("/lounge/chat", {
         method: "POST",
         body: JSON.stringify({
-          role: activeRole,
+          role: effectiveRole,
           message: text,
           history: historyPayload.slice(0, -1),
-          pass_code: passCode,
-          visitor_id: visitorId,
+          pass_code: effectivePass,
+          visitor_id: effectiveVid,
           voice_call: true,
         }),
       });
@@ -765,18 +893,114 @@ export function LoungeClient() {
     }
   }
 
-  function detectMicUnavailable(): boolean {
+  sendVoiceCallTurnRef.current = sendVoiceCallTurn;
+
+  function detectInAppOrNoMic(): boolean {
+    if (typeof window === "undefined") return false;
     const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
     const ua = navigator.userAgent || "";
-    const inApp = /Threads|Barcelona|Instagram|Line\/|FBAN|FBAV|MicroMessenger/i.test(ua);
+    const inApp = /Threads|Barcelona|Instagram|Line\/|FBAN|FBAV|Messenger|MicroMessenger|WeChat|TikTok|ByteLocale|Musical_ly|BytedanceWebview|WebView|; wv\)/i.test(ua);
     return inApp || !(w.SpeechRecognition || w.webkitSpeechRecognition);
   }
 
+  function buildSafariOpenUrl(): string {
+    if (typeof window === "undefined") return "https://glimmer-tavern.onrender.com/lounge";
+    const activePass = getActivePassCode();
+    const u = new URL("/lounge", window.location.origin);
+    if (activePass) u.searchParams.set("pass", activePass);
+    return u.toString();
+  }
+
+  async function handleCopySafariUrl() {
+    const url = buildSafariOpenUrl();
+    try {
+      await navigator.clipboard.writeText(url);
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = url;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        /* ignore */
+      }
+    }
+    setCopiedUrlToast(true);
+    window.setTimeout(() => setCopiedUrlToast(false), 2600);
+  }
+
+  function stopHandsFreeMic() {
+    if (vadTimerRef.current !== null) {
+      window.clearTimeout(vadTimerRef.current);
+      vadTimerRef.current = null;
+    }
+    if (recRestartTimerRef.current !== null) {
+      window.clearTimeout(recRestartTimerRef.current);
+      recRestartTimerRef.current = null;
+    }
+    if (vadIntervalRef.current !== null) {
+      window.clearInterval(vadIntervalRef.current);
+      vadIntervalRef.current = null;
+    }
+    if (recognitionRef.current) {
+      const rec = recognitionRef.current as { onend: unknown; onerror: unknown; stop: () => void; abort?: () => void };
+      rec.onend = null;
+      rec.onerror = null;
+      try {
+        rec.abort ? rec.abort() : rec.stop();
+      } catch {
+        /* ignore */
+      }
+      recognitionRef.current = null;
+    }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          /* ignore */
+        }
+      });
+      micStreamRef.current = null;
+    }
+    setCallListening(false);
+    setCallInterimText("");
+    interimTextRef.current = "";
+  }
+
   function openVoiceCall() {
+    if (detectInAppOrNoMic()) {
+      setInAppModalOpen(true);
+      return;
+    }
     unlockCallAudio();
     setCallTapToPlayUrl("");
-    setCallTextOnly(detectMicUnavailable());
+    setCallMuted(false);
+    callMutedRef.current = false;
     setCallOpen(true);
+  }
+
+  function closeVoiceCall() {
+    stopHandsFreeMic();
+    stopAllCallAudio(true);
+    setCallOpen(false);
+    setCallMuted(false);
+    callMutedRef.current = false;
+  }
+
+  function toggleMute() {
+    const next = !callMutedRef.current;
+    callMutedRef.current = next;
+    setCallMuted(next);
+    if (next) {
+      stopHandsFreeMic();
+    } else if (callOpenRef.current) {
+      void startContinuousListening();
+    }
   }
 
   function playCallReply(url: string) {
@@ -795,12 +1019,14 @@ export function LoungeClient() {
     );
   }
 
-  function flushListeningNow() {
+  function commitUtteranceAndSend() {
     if (vadTimerRef.current !== null) {
       window.clearTimeout(vadTimerRef.current);
       vadTimerRef.current = null;
     }
     const text = interimTextRef.current.trim();
+    interimTextRef.current = "";
+    setCallInterimText("");
     if (recognitionRef.current) {
       try {
         (recognitionRef.current as { stop: () => void }).stop();
@@ -808,21 +1034,52 @@ export function LoungeClient() {
         /* ignore */
       }
     }
-    setCallListening(false);
-    setCallInterimText("");
-    interimTextRef.current = "";
-    if (text) void sendVoiceCallTurn(text);
+    if (text) void sendVoiceCallTurnRef.current(text);
   }
 
-  function handleBargeInAndListen() {
-    stopAllCallAudio(true);
-    setCallBusy(false);
-    if (!callListening && !callTextOnly) {
-      toggleVoiceMic();
+  async function startWebAudioVadBargeIn() {
+    if (micStreamRef.current || !navigator.mediaDevices?.getUserMedia) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      if (!callOpenRef.current || callMutedRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      micStreamRef.current = stream;
+      const ctx = ensureAudioContext();
+      if (!ctx) return;
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      src.connect(analyser);
+      const data = new Float32Array(analyser.fftSize);
+      let loudFrames = 0;
+      vadIntervalRef.current = window.setInterval(() => {
+        if (!callOpenRef.current || callMutedRef.current) return;
+        analyser.getFloatTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+        const rms = Math.sqrt(sum / data.length);
+        // 偵測用戶開口立即 <0.1s 打斷 AI 語音（Barge-in）
+        if (rms > 0.045) {
+          loudFrames += 1;
+          if (loudFrames >= 2 && (activeSourcesRef.current.size > 0 || callSpeakingRef.current)) {
+            stopAllCallAudio(true);
+            setCallBusy(false);
+          }
+        } else {
+          loudFrames = 0;
+        }
+      }, 40);
+    } catch {
+      /* 若瀏覽器未授予 getUserMedia 或測試環境無硬體麥克風，仍由 SpeechRecognition 持續運作 */
     }
   }
 
-  function toggleVoiceMic() {
+  async function startContinuousListening() {
+    if (!callOpenRef.current || callMutedRef.current) return;
     type SpeechRecEvent = {
       results: ArrayLike<{ isFinal?: boolean; 0?: { transcript: string } }>;
     };
@@ -837,24 +1094,19 @@ export function LoungeClient() {
       onend: (() => void) | null;
       start: () => void;
       stop: () => void;
+      abort?: () => void;
     };
     const w = window as unknown as { SpeechRecognition?: SpeechRecCtor; webkitSpeechRecognition?: SpeechRecCtor };
     const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition;
     if (!Ctor) {
-      setCallTextOnly(true);
+      closeVoiceCall();
+      setInAppModalOpen(true);
       return;
     }
-    // 若正在講話中按下麥克風：直接送出目前講完的內容（零等待）
-    if (callListening && recognitionRef.current) {
-      flushListeningNow();
-      return;
-    }
-    // 插話打斷（Barge-in）：按下麥克風瞬間立刻閉嘴並取消合成
-    stopAllCallAudio(true);
-    setCallBusy(false);
-    interimTextRef.current = "";
-    setCallInterimText("");
 
+    void startWebAudioVadBargeIn();
+
+    if (recognitionRef.current) return;
     const rec = new Ctor();
     rec.lang = "zh-TW";
     rec.continuous = true;
@@ -864,23 +1116,31 @@ export function LoungeClient() {
     setCallListening(true);
 
     rec.onspeechstart = () => {
-      if (activeSourcesRef.current.size > 0) stopAllCallAudio(true);
+      if (activeSourcesRef.current.size > 0 || callSpeakingRef.current) {
+        stopAllCallAudio(true);
+        setCallBusy(false);
+      }
     };
 
     rec.onresult = (event) => {
+      if (callMutedRef.current) return;
       let combined = "";
       for (let i = 0; i < event.results.length; i++) {
         combined += event.results[i]?.[0]?.transcript || "";
       }
       const trimmed = combined.trim();
       if (!trimmed) return;
+      if (activeSourcesRef.current.size > 0 || callSpeakingRef.current) {
+        stopAllCallAudio(true);
+        setCallBusy(false);
+      }
       interimTextRef.current = trimmed;
       setCallInterimText(trimmed);
 
-      // 0.7s（700ms）VAD 語音停頓自動送出門檻，徹底消除乾等
+      // 0.7s（700ms）靜音端點偵測自動送出（免手動按鍵）
       if (vadTimerRef.current !== null) window.clearTimeout(vadTimerRef.current);
       vadTimerRef.current = window.setTimeout(() => {
-        flushListeningNow();
+        commitUtteranceAndSend();
       }, 700);
     };
 
@@ -889,21 +1149,55 @@ export function LoungeClient() {
         window.clearTimeout(vadTimerRef.current);
         vadTimerRef.current = null;
       }
+      recognitionRef.current = null;
       setCallListening(false);
       const code = e?.error || "";
-      if (["not-allowed", "service-not-allowed", "audio-capture"].includes(code) || !code) {
-        setCallTextOnly(true);
+      if (["not-allowed", "service-not-allowed", "audio-capture"].includes(code)) {
+        closeVoiceCall();
+        setInAppModalOpen(true);
       }
     };
 
     rec.onend = () => {
+      recognitionRef.current = null;
       setCallListening(false);
       if (interimTextRef.current.trim()) {
-        flushListeningNow();
+        const pending = interimTextRef.current.trim();
+        interimTextRef.current = "";
+        setCallInterimText("");
+        void sendVoiceCallTurnRef.current(pending);
+      }
+      if (callOpenRef.current && !callMutedRef.current) {
+        recRestartTimerRef.current = window.setTimeout(() => {
+          if (callOpenRef.current && !callMutedRef.current) {
+            void startContinuousListening();
+          }
+        }, 120);
       }
     };
-    rec.start();
+
+    try {
+      rec.start();
+    } catch {
+      recognitionRef.current = null;
+      setCallListening(false);
+    }
   }
+
+  // 接通瞬間即自動開啟麥克風連續聆聽；掛斷時徹底釋放
+  useEffect(() => {
+    if (!callOpen) {
+      stopHandsFreeMic();
+      return;
+    }
+    if (!callMuted) {
+      void startContinuousListening();
+    }
+    return () => {
+      stopHandsFreeMic();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [callOpen]);
 
   async function handleVerifyPass(e: FormEvent) {
     e.preventDefault();
@@ -911,19 +1205,12 @@ export function LoungeClient() {
     if (!code) return;
     setPassNotice("");
     try {
-      const res = await api<{ valid: boolean; code: string; expires_at: string }>("/lounge/verify-pass", {
+      const res = await api<{ valid: boolean; code: string; expires_at: string; is_permanent?: boolean }>("/lounge/verify-pass", {
         method: "POST",
         body: JSON.stringify({ pass_code: code, visitor_id: visitorId }),
       });
-      setPassCode(res.code);
-      setShowCliffhangerLock(false);
-      setCallPaywallMsg("");
-      setPassNotice("專屬包廂鑰匙已生效！記憶已自動延續，接下來 7 日無限暢聊與深夜語音電話已開啟。");
-      try {
-        window.localStorage.setItem(PASS_STORAGE_KEY, res.code);
-      } catch {
-        /* ignore */
-      }
+      persistPassCode(res.code);
+      setPassNotice(res.is_permanent ? "♾️ 永久 VIP 黑卡已啟用，隨時推門進包廂。" : "通行碼已啟用，微醺包廂已為你解鎖。");
     } catch (reason) {
       setPassNotice(errorText(reason));
     }
@@ -1270,16 +1557,17 @@ export function LoungeClient() {
         {passNotice && <p className="mt-2 text-sm text-amber">{passNotice}</p>}
       </details>
 
-      {/* Full-Screen 📞 語音通話 Overlay */}
+      {/* Full-Screen 📞 純語音通話 Overlay（零打字框、零對講機按鈕、375px 零重疊） */}
       {callOpen && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="深夜語音通話中"
-          className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-gradient-to-b from-[#110e15] via-[#0b0b0f] to-[#19110a] px-6 py-8 text-center"
+          className="fixed inset-0 z-50 flex h-[100dvh] w-full flex-col items-center justify-between overflow-hidden bg-gradient-to-b from-[#110e15] via-[#0b0b0f] to-[#19110a] px-5 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))] text-center"
         >
-          <div className="flex w-full max-w-md items-center justify-between text-xs text-mist">
-            <span className="inline-flex items-center gap-1.5 text-emerald-300">
+          {/* Top Bar */}
+          <div className="flex w-full max-w-md shrink-0 items-center justify-between gap-2 text-xs text-mist">
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-emerald-300">
               <span className="size-2 animate-pulse rounded-full bg-emerald-400" />
               深夜語音通話中
             </span>
@@ -1287,172 +1575,187 @@ export function LoungeClient() {
             <button
               type="button"
               onClick={() => setCallCaptionsOn((v) => !v)}
-              className="rounded-full border border-whisky/30 px-3 py-1 text-xs text-cream hover:border-amber"
+              className="shrink-0 whitespace-nowrap rounded-full border border-whisky/30 px-3 py-1 text-xs text-cream hover:border-amber"
             >
               {callCaptionsOn ? "字幕：開" : "字幕：關"}
             </button>
           </div>
 
-          {callTextOnly && (
-            <p className="mt-3 w-full max-w-md rounded-xl border border-amber/30 bg-amber/10 px-4 py-2 text-xs leading-relaxed text-amber">
-              若想直接開口講電話，可點右上角「⋯」改以 Safari／Chrome 開啟包廂
-            </p>
-          )}
-
-          {callTapToPlayUrl && (
-            <button
-              type="button"
-              onClick={() => {
-                const el = callAudioRef.current;
-                if (!el) return;
-                el.src = callTapToPlayUrl;
-                void el.play().then(() => setCallTapToPlayUrl(""), () => {});
-              }}
-              className="btn-primary mt-3 px-5 py-2 text-sm"
-            >
-              ▶ 點一下播放{roleMeta.pronoun}的語音回話
-            </button>
-          )}
-
-          {/* Breathing Character Avatar */}
-          <div className="flex flex-col items-center">
-            <button type="button" onClick={handleBargeInAndListen} title="點一下立即插話" className="relative flex size-36 items-center justify-center focus:outline-none">
-              <div className="call-pulse absolute inset-0 rounded-full bg-amber/25 blur-xl" />
-              <div className="call-pulse absolute inset-2 rounded-full border border-amber/40" />
-              <div className="relative flex size-28 items-center justify-center rounded-full border-2 border-amber/70 bg-ink text-5xl shadow-[0_0_40px_rgba(224,159,62,0.35)]">
-                {roleMeta.avatar}
-              </div>
-            </button>
-            <h2 className="mt-5 font-display text-2xl font-semibold text-cream">{roleMeta.name}</h2>
-            <p className="mt-1 text-xs text-amber">
-              🔥 微醺默契度 {baseWarmth}° ·{" "}
-              {callListening
-                ? "聽你說…"
-                : callSpeaking
-                  ? "正在開口…（點頭像可插話）"
-                  : callBusy
-                    ? "聽到了，馬上回你…"
-                    : callWsReady
-                      ? "全雙工電話連線中"
-                      : "電話連線中"}
-            </p>
-            {callListening && callInterimText && (
-              <div className="mt-2 flex items-center gap-2 rounded-full border border-amber/40 bg-amber/10 px-3.5 py-1 text-xs text-cream">
-                <span className="max-w-[200px] truncate">「{callInterimText}」</span>
-                <button
-                  type="button"
-                  onClick={flushListeningNow}
-                  className="shrink-0 rounded-full bg-amber px-2.5 py-0.5 font-semibold text-ink"
-                >
-                  ⚡ 立即送出
-                </button>
-              </div>
-            )}
-            {(callSpeaking || callBusy) && !callListening && (
+          {/* Center Avatar + Live Status + Waveform + Captions */}
+          <div className="flex min-h-0 w-full max-w-md flex-1 flex-col items-center justify-center overflow-y-auto py-3">
+            {callTapToPlayUrl && (
               <button
                 type="button"
-                onClick={handleBargeInAndListen}
-                className="mt-2 rounded-full border border-amber/50 bg-black/50 px-3.5 py-1 text-xs text-amber hover:bg-amber/15"
+                onClick={() => {
+                  const el = callAudioRef.current;
+                  if (!el) return;
+                  el.src = callTapToPlayUrl;
+                  void el.play().then(() => setCallTapToPlayUrl(""), () => {});
+                }}
+                className="btn-primary mb-3 px-5 py-2 text-sm"
               >
-                ✋ 插話打斷
+                ▶ 點一下播放{roleMeta.pronoun}的語音回話
               </button>
             )}
 
+            <div className="relative flex size-32 shrink-0 items-center justify-center sm:size-36">
+              <div className="call-pulse absolute inset-0 rounded-full bg-amber/25 blur-xl" />
+              <div className="call-pulse absolute inset-2 rounded-full border border-amber/40" />
+              <div className="relative flex size-24 items-center justify-center rounded-full border-2 border-amber/70 bg-ink text-5xl shadow-[0_0_40px_rgba(224,159,62,0.35)] sm:size-28">
+                {roleMeta.avatar}
+              </div>
+            </div>
+
+            <h2 className="mt-4 font-display text-2xl font-semibold text-cream">{roleMeta.name}</h2>
+            <p className="mt-1 text-xs text-amber">
+              🔥 微醺默契度 {baseWarmth}° ·{" "}
+              {callMuted
+                ? "已靜音"
+                : callSpeaking
+                  ? "正在回你…（直接開口即可插話）"
+                  : callBusy
+                    ? "聽到了，馬上回你…"
+                    : callListening
+                      ? "免手動聆聽中，直接開口說…"
+                      : callWsReady
+                        ? "全雙工連線中"
+                        : "通話連線中…"}
+            </p>
+
+            {!callMuted && callInterimText && (
+              <div className="mt-2 max-w-[90%] rounded-full border border-amber/40 bg-amber/10 px-3.5 py-1 text-xs text-cream">
+                <span className="block truncate">「{callInterimText}」</span>
+              </div>
+            )}
+
             {/* Live Waveform */}
-            <div className="mt-5 flex h-9 w-56 items-center justify-between gap-1.5" aria-hidden="true">
+            <div className="mt-4 flex h-8 w-52 shrink-0 items-center justify-between gap-1.5" aria-hidden="true">
               {WAVE_BARS.slice(0, 14).map((h, i) => (
                 <span
                   key={i}
-                  className="wave-bar w-1.5 rounded-full bg-gradient-to-t from-whisky to-amber"
+                  className={
+                    "wave-bar w-1.5 rounded-full bg-gradient-to-t from-whisky to-amber " +
+                    (callMuted ? "opacity-30" : "")
+                  }
                   style={{ height: `${h}%`, animationDelay: `${(i % 5) * 0.14}s` }}
                 />
               ))}
             </div>
 
             {callCaptionsOn && callCaption && (
-              <p className="mt-5 max-w-md rounded-2xl border border-whisky/20 bg-black/40 px-5 py-3 text-sm leading-relaxed text-cream/95">
+              <div className="mt-4 max-h-28 w-full overflow-y-auto rounded-2xl border border-whisky/20 bg-black/45 px-4 py-3 text-sm leading-relaxed text-cream/95 break-words">
                 「{callCaption}」
-              </p>
+              </div>
             )}
 
             {callPaywallMsg && (
-              <div className="mt-4 max-w-md space-y-2 rounded-2xl border border-amber/45 bg-amber/10 p-4 text-left text-xs text-cream">
-                <p>{callPaywallMsg}</p>
+              <div className="mt-3 w-full space-y-2 rounded-2xl border border-amber/45 bg-amber/10 p-3.5 text-left text-xs text-cream">
+                <p className="leading-relaxed">{callPaywallMsg}</p>
                 <div className="flex flex-wrap gap-2 pt-1">
-                  <Link href="/app?plan=PASS_599" className="btn-primary px-4 py-2 text-xs">
-                    🗝️ 收下 7 日專屬包廂鑰匙（NT$599）
+                  <Link href="/app?plan=PASS_599" className="btn-primary px-3.5 py-1.5 text-xs">
+                    🗝️ 7 日專屬包廂（NT$599）
                   </Link>
-                  <Link href="/app?plan=SINGLE_199" className="btn-ghost px-4 py-2 text-xs">
-                    🥃 深夜通話加時微醺杯（NT$199）
+                  <Link href="/app?plan=SINGLE_199" className="btn-ghost px-3.5 py-1.5 text-xs">
+                    🥃 加時微醺杯（NT$199）
                   </Link>
                 </div>
               </div>
             )}
           </div>
 
-          {/* Call Controls: Mic + Fallback Text + Hang Up */}
-          <div className="w-full max-w-md space-y-4">
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void sendVoiceCallTurn(callInput);
-              }}
-              className="flex items-center gap-2"
-            >
-              <input
-                className="field flex-1 text-sm"
-                value={callInput}
-                onChange={(e) => setCallInput(e.target.value)}
-                placeholder={callTextOnly ? "在這裡打字說話，" + roleMeta.pronoun + "會親口用語音回你…" : "不方便開口？直接打字，我一樣用語音回你…"}
-                disabled={callBusy}
-              />
-              <button
-                type="submit"
-                disabled={callBusy || !callInput.trim()}
-                className={(callTextOnly ? "btn-primary" : "btn-ghost") + " shrink-0 px-4 py-2 text-xs"}
-              >
-                {callTextOnly ? "送出・聽語音回話" : "傳送"}
-              </button>
-            </form>
+          {/* Native Phone Bottom Controls: ONLY Mute + Hangup */}
+          <div className="flex w-full max-w-md shrink-0 flex-col items-center gap-3 pt-2">
+            <div className="flex items-center justify-center gap-12">
+              <div className="flex flex-col items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={toggleMute}
+                  aria-label={callMuted ? "取消靜音" : "靜音"}
+                  aria-pressed={callMuted}
+                  className={
+                    "flex size-16 items-center justify-center rounded-full border transition " +
+                    (callMuted
+                      ? "border-amber bg-amber text-ink shadow-[0_0_24px_rgba(224,159,62,0.55)]"
+                      : "border-white/25 bg-white/10 text-white hover:border-amber hover:bg-white/15")
+                  }
+                >
+                  {callMuted ? (
+                    <svg viewBox="0 0 24 24" className="size-7" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <line x1="2" y1="2" x2="22" y2="22" />
+                      <path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2" />
+                      <path d="M5 10v2a7 7 0 0 0 12 5" />
+                      <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33" />
+                      <path d="M9 9v3a3 3 0 0 0 5.12 2.12" />
+                      <line x1="12" y1="19" x2="12" y2="22" />
+                    </svg>
+                  ) : (
+                    <svg viewBox="0 0 24 24" className="size-7" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                      <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                      <line x1="12" y1="19" x2="12" y2="22" />
+                    </svg>
+                  )}
+                </button>
+                <span className="text-xs font-medium text-cream/90">{callMuted ? "取消靜音" : "靜音"}</span>
+              </div>
 
-            {callTextOnly ? (
-              <p className="text-sm font-semibold text-amber">⌨️ 打字說話・聽他／她親口語音回話</p>
-            ) : null}
-            <div className="flex items-center justify-center gap-6">
-              {!callTextOnly && (
+              <div className="flex flex-col items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={closeVoiceCall}
+                  aria-label="掛斷通話"
+                  className="flex size-16 items-center justify-center rounded-full bg-rose-600 text-white shadow-[0_0_24px_rgba(225,29,72,0.55)] transition hover:bg-rose-500 active:scale-95"
+                >
+                  <svg viewBox="0 0 24 24" className="size-7" fill="currentColor" aria-hidden="true">
+                    <path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.996.996 0 0 1 0-1.41C3.31 8.65 7.45 7 12 7s8.69 1.65 11.71 4.67a.996.996 0 0 1 0 1.41l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28a11.27 11.27 0 0 0-2.67-1.85.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9Z" />
+                  </svg>
+                </button>
+                <span className="text-xs font-medium text-cream/90">掛斷</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 內建瀏覽器（LINE / IG / Threads 等）麥克風受限單一乾淨引導視窗（絕不偷改成打字框） */}
+      {inAppModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="目前視窗不支援麥克風通話"
+          className="fixed inset-0 z-50 flex h-[100dvh] w-full items-center justify-center bg-black/80 px-5 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-sm rounded-3xl border border-amber/35 bg-[#15121c] p-6 text-center shadow-2xl">
+            <div className="mx-auto flex size-14 items-center justify-center rounded-full border border-amber/40 bg-amber/15 text-amber">
+              <svg viewBox="0 0 24 24" className="size-7" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <line x1="2" y1="2" x2="22" y2="22" />
+                <path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2" />
+                <path d="M5 10v2a7 7 0 0 0 12 5" />
+                <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33" />
+                <path d="M9 9v3a3 3 0 0 0 5.12 2.12" />
+                <line x1="12" y1="19" x2="12" y2="22" />
+              </svg>
+            </div>
+            <h2 className="mt-4 font-display text-xl font-semibold text-cream">目前視窗不支援麥克風通話</h2>
+            <p className="mt-2 text-sm leading-relaxed text-mist">
+              請用 Safari（iPhone）或 Chrome（Android）開啟，即可享受免手動語音通話。
+            </p>
+            <div className="mt-5 flex flex-col gap-2.5">
               <button
                 type="button"
-                onClick={toggleVoiceMic}
-                className={
-                  "flex size-16 flex-col items-center justify-center rounded-full border text-xs font-semibold transition " +
-                  (callListening
-                    ? "border-amber bg-amber text-ink shadow-[0_0_28px_rgba(224,159,62,0.65)]"
-                    : "border-whisky/40 bg-white/10 text-cream hover:border-amber")
-                }
+                onClick={() => void handleCopySafariUrl()}
+                className="btn-primary w-full py-3 text-sm font-semibold"
               >
-                <span className="text-xl">{callListening ? "🎙️" : "🎤"}</span>
-                <span>{callListening ? "送出" : callSpeaking ? "插話" : "說話"}</span>
+                {copiedUrlToast ? "✓ 已複製網址，請貼到 Safari 開啟" : "複製網址用 Safari 開啟"}
               </button>
-
-              )}
               <button
                 type="button"
-                onClick={() => setCallOpen(false)}
-                className="flex size-16 flex-col items-center justify-center rounded-full bg-rose-600 text-xs font-semibold text-white shadow-[0_0_24px_rgba(225,29,72,0.5)] transition hover:bg-rose-500"
+                onClick={() => setInAppModalOpen(false)}
+                className="btn-ghost w-full py-2.5 text-sm"
               >
-                <span className="text-xl">📵</span>
-                <span>掛斷</span>
+                回文字聊天
               </button>
             </div>
-
-            {callTurns >= 2 && !passCode && (
-              <p className="text-xs text-amber/90">
-                想繼續這通深夜電話？
-                <Link href="/app?plan=SINGLE_199" className="ml-1 underline">
-                  🥃 加點深夜通話微醺杯（NT$199）
-                </Link>
-              </p>
-            )}
           </div>
         </div>
       )}

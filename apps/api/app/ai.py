@@ -21,6 +21,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpe
 from pydantic import BaseModel, Field
 
 from .config import settings
+from . import tts_preprocess
 
 log = logging.getLogger("glimmer.ai")
 T = TypeVar("T", bound=BaseModel)
@@ -491,7 +492,7 @@ def _elevenlabs_tts_bytes(script: str, voice_id: str, model_id: str) -> bytes:
     if not api_key:
         raise HTTPException(503, "語音服務金鑰尚未設定，請稍後再試")
     is_v3 = "v3" in model_id.lower()
-    text = script.strip() if is_v3 else _strip_audio_tags(script)
+    text = tts_preprocess.prepare_for_elevenlabs(script, keep_audio_tags=is_v3)
     voice_settings = (
         {"stability": 0.5}
         if is_v3
@@ -503,7 +504,10 @@ def _elevenlabs_tts_bytes(script: str, voice_id: str, model_id: str) -> bytes:
         }
     )
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128"
-    payload = json.dumps({"text": text, "model_id": model_id, "voice_settings": voice_settings}).encode("utf-8")
+    body: dict[str, object] = {"text": text, "model_id": model_id, "voice_settings": voice_settings}
+    if tts_preprocess.supports_language_code(model_id):
+        body["language_code"] = "zh"
+    payload = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=payload,
@@ -927,16 +931,18 @@ async def elevenlabs_tts_stream_http(
     if not api_key:
         raise HTTPException(503, "語音服務金鑰尚未設定，請稍後再試")
     chosen_model = (model_id or settings.elevenlabs_voice_call_model_id or "eleven_flash_v2_5").strip()
-    text = _strip_audio_tags(script) if "v3" not in chosen_model.lower() else script.strip()
+    text = tts_preprocess.prepare_for_elevenlabs(script, keep_audio_tags=("v3" in chosen_model.lower()))
     url = (
         f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream"
         f"?optimize_streaming_latency=4&output_format=mp3_44100_64"
     )
-    payload = {
+    payload: dict[str, object] = {
         "text": text,
         "model_id": chosen_model,
         "voice_settings": _voice_call_tts_settings(chosen_model),
     }
+    if tts_preprocess.supports_language_code(chosen_model):
+        payload["language_code"] = "zh"
     ac = _get_el_async_client()
     async with ac.stream(
         "POST",
@@ -1001,9 +1007,10 @@ async def stream_llm_to_elevenlabs_ws(
                 await res
         return "".join(full_parts).strip(), llm_first_ms, ttfa_ms
 
+    lang_qs = "&language_code=zh" if tts_preprocess.supports_language_code(chosen_model) else ""
     ws_url = (
         f"wss://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream-input"
-        f"?model_id={chosen_model}&optimize_streaming_latency=4&output_format=pcm_24000"
+        f"?model_id={chosen_model}&optimize_streaming_latency=4&output_format=pcm_24000{lang_qs}"
     )
     bos_payload = {
         "text": " ",
@@ -1047,20 +1054,21 @@ async def stream_llm_to_elevenlabs_ws(
                     if asyncio.iscoroutine(res):
                         await res
                     buf += clean
-                    has_punct = any(ch in punct_chars for ch in clean)
-                    if (not first_flushed and (len(buf) >= 5 or has_punct)) or (
-                        first_flushed and (has_punct or len(buf) >= 10)
-                    ):
-                        await el_ws.send(
-                            json.dumps({"text": buf + " ", "try_trigger_generation": True})
-                        )
+                    if tts_preprocess.should_flush_tts_chunk(buf, first_flushed):
+                        tts_chunk = tts_preprocess.prepare_for_elevenlabs(buf, keep_audio_tags=False)
+                        if tts_chunk:
+                            await el_ws.send(
+                                json.dumps({"text": tts_chunk + " ", "try_trigger_generation": True})
+                            )
+                            first_flushed = True
                         buf = ""
-                        first_flushed = True
                 if not cancel_event.is_set():
                     if buf:
-                        await el_ws.send(
-                            json.dumps({"text": buf + " ", "try_trigger_generation": True})
-                        )
+                        tts_chunk = tts_preprocess.prepare_for_elevenlabs(buf, keep_audio_tags=False)
+                        if tts_chunk:
+                            await el_ws.send(
+                                json.dumps({"text": tts_chunk + " ", "try_trigger_generation": True})
+                            )
                     await el_ws.send(json.dumps({"text": ""}))
             except asyncio.CancelledError:
                 raise

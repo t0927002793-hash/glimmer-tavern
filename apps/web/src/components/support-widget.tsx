@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { api, errorText } from "@/lib/api";
 
 const QUICK_FAQS = [
@@ -29,6 +29,24 @@ const QUICK_FAQS = [
 type Msg = { role: "user" | "assistant"; content: string };
 
 export function SupportWidget() {
+  const [hiddenForCall, setHiddenForCall] = useState(false);
+
+  useEffect(() => {
+    const sync = () => {
+      const active = document.body.dataset.voiceCallOpen === "true";
+      setHiddenForCall(active);
+      if (active) setOpen(false);
+    };
+    sync();
+    const onState = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ open?: boolean }>).detail;
+      const active = Boolean(detail?.open);
+      setHiddenForCall(active);
+      if (active) setOpen(false);
+    };
+    window.addEventListener("glimmer:voice-call-state", onState);
+    return () => window.removeEventListener("glimmer:voice-call-state", onState);
+  }, []);
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
@@ -62,6 +80,8 @@ export function SupportWidget() {
       setBusy(false);
     }
   }
+
+  if (hiddenForCall) return null;
 
   return (
     <div className="fixed right-4 bottom-4 z-50 flex flex-col items-end sm:right-6 sm:bottom-6">
