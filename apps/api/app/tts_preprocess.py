@@ -3,7 +3,12 @@
 目的：
 1. 鎖定 language_code="zh"（適用 eleven_flash_v2_5 / eleven_turbo_v2_5），避免短句被誤判為日文或粵語。
 2. 繁體轉簡體（opencc t2s），大幅提升 ElevenLabs 中文 G2P 四聲與咬字準確度（修正「睡」誤讀為「水」等問題）。
-3. 台灣日常口語與「睡、還、著、重、行」五大易錯多音字消歧正規化，並避免在串流分塊時把詞組切斷導致變調。
+3. 修正簡體多音字 G2P 誤傷：
+   - 簡體「么」(U+4E48) 同時對應「麼(me)」與「幺(yāo)」，ElevenLabs flash_v2_5 會在「这么晚了」誤讀為「这要晚了(zhè yāo)」；
+     因此將「這麼／那麼／什麼／怎麼／多麼」詞組固定保留為無歧義的「麼」(U+9EBC)。
+   - 「行」(háng vs xíng) 採詞彙級消歧：僅將無歧義 háng 詞組（如「銀行→银航」「行業→航业」「分行→分航」等）於 TTS 輸入層提示為單音字「航」，
+     保留所有 xíng 詞組（「不行」「還行」「行動」「旅行」「執行」「進行」「可行」「流行」「人行道」「發行」等）原字「行」不動，嚴禁全域暴力替換。
+4. 台灣日常口語與「睡、還、著、重、行」五大易錯多音字消歧正規化，並避免在串流分塊時把詞組切斷導致變調。
 """
 
 from __future__ import annotations
@@ -17,7 +22,7 @@ except ImportError:  # pragma: no cover - 本機極簡測試環境降級備援
     _OpenCC = None
 
 AUDIO_TAG_RE = re.compile(r"\[[a-zA-Z][a-zA-Z0-9_\s-]{0,24}\]")
-MARKDOWN_RE = re.compile(r"[*_~`#]+")
+MARKDOWN_RE = re.compile(r"[*_~\`#]+")
 ELLIPSIS_RE = re.compile(r"(?:……|\.\.\.|…)+")
 MULTI_SPACE_RE = re.compile(r"\s+")
 
@@ -35,9 +40,11 @@ _FALLBACK_T2S = str.maketrans({
     "夢": "梦", "頭": "头", "餓": "饿", "燈": "灯", "館": "馆", "廂": "厢",
     "語": "语", "號": "号", "碼": "码", "鑰": "钥", "銀": "银", "錢": "钱",
     "複": "复", "輕": "轻", "急": "急", "帳": "账", "歸": "归", "業": "业",
+    "員": "员", "內": "内", "轉": "转", "規": "规", "動": "动", "執": "执",
+    "進": "进", "發": "发", "運": "运", "舉": "举", "實": "实",
 })
 
-# 繁轉簡後的台灣口語與「睡、還、著、重、行」多音字消歧微調表（不影響畫面繁體字幕）
+# 繁轉簡後的台灣口語與多音字詞彙級消歧表（僅影響 TTS 合成輸入，畫面字幕一律維持繁體不動）
 _POST_T2S_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     # 「喔」在中文 TTS 容易讀成 wō 並牽連前字變調（「不睡喔」易拖成三聲水），改為輕聲「哦」四聲更穩
     ("喔", "哦"),
@@ -47,7 +54,13 @@ _POST_T2S_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("干嘛", "干吗"),
     # 「睡」字相關口語正規化
     ("睡觉觉", "睡觉"),
-    ("什么啊", "什么呀"),
+    ("什么啊", "什麼呀"),
+    # 防止簡體「么」(U+4E48，同時對應 麼 me / 幺 yāo) 被 ElevenLabs flash_v2_5 誤讀成「要 (yāo)」
+    ("这么", "這麼"),
+    ("那么", "那麼"),
+    ("什么", "什麼"),
+    ("怎么", "怎麼"),
+    ("多么", "多麼"),
     # 「著」字（zhe vs zháo vs zhuó）：避免台灣異體「着/著」混用導致誤讀為 zhù
     ("睡著", "睡着"),
     ("看著", "看着"),
@@ -58,14 +71,31 @@ _POST_T2S_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     # 「重」字（zhòng vs chóng）：台灣「重覆」正規化為標準簡體「重复」，確保讀 chóng
     ("重覆", "重复"),
     ("重復", "重复"),
-    # 「行」字（xíng vs háng）：確保「銀行／行業／還行」皆為標準簡體詞組
-    ("銀行", "银行"),
-    ("行業", "行业"),
-    ("還行", "还行"),
+    # 「行」字詞彙級消歧（僅針對無歧義 háng 詞組，改以單音字「航」提示發音；嚴禁全域替換，所有 xíng 詞組如「不行／行動／旅行／執行／進行／可行／流行／人行道／發行／還行」均原字保留）
+    ("银行", "银航"),
+    ("行业", "航业"),
+    ("分行", "分航"),
+    ("总行", "总航"),
+    ("支行", "支航"),
+    ("行员", "航员"),
+    ("内行", "内航"),
+    ("外行", "外航"),
+    ("行情", "航情"),
+    ("行家", "航家"),
+    ("行话", "航话"),
+    ("行规", "航规"),
+    ("行列", "航列"),
+    ("排行榜", "排航榜"),
+    ("排行", "排航"),
+    ("转行", "转航"),
+    ("改行", "改航"),
+    ("入行", "入航"),
+    ("在行", "在航"),
+    ("本行", "本航"),
 )
 
-# 串流分塊時避免在詞組開頭／副詞後切斷（例如「不｜睡」「早点｜睡」「还｜不睡」「银｜行」「睡｜着」「看｜着」「重｜复」「不｜行」）
-_DANGLING_PREFIX_CHARS = frozenset("不還还没沒很太真最都也又再就才只剛刚早點点這这那什怎重行著着銀银看聽听陪歸归")
+# 串流分塊時避免在詞組開頭／副詞後切斷（例如「這｜麼」「不｜睡」「早点｜睡」「还｜不睡」「银｜行」「睡｜着」「看｜着」「重｜复」「不｜行」）
+_DANGLING_PREFIX_CHARS = frozenset("不還还没沒很太真最都也又再就才只剛刚早點点這这那什怎多重行著着銀银看聽听陪歸归分總总支內内外轉转改入在本排")
 _PUNCT_CHARS = frozenset("，。？！、；：,.?!;:")
 
 
@@ -75,16 +105,17 @@ def _get_opencc():
         return None
     try:
         return _OpenCC("t2s")
-    except Exception:  # pragma: no cover
+    except Exception:
         return None
 
 
 def to_simplified(text: str) -> str:
-    if not text:
-        return ""
     cc = _get_opencc()
     if cc is not None:
-        return cc.convert(text)
+        try:
+            return cc.convert(text)
+        except Exception:
+            pass
     return text.translate(_FALLBACK_T2S)
 
 
@@ -95,7 +126,7 @@ def supports_language_code(model_id: str) -> bool:
 
 
 def prepare_for_elevenlabs(text: str, *, keep_audio_tags: bool = False) -> str:
-    """將繁體中文轉為適合 ElevenLabs 標準中文咬字的簡體預處理字串（不影響畫面繁體字幕）。"""
+    """將繁體中文轉為適合 ElevenLabs 標準中文咬字的預處理字串（不影響畫面繁體字幕）。"""
     if not text:
         return ""
     out = text.strip()
@@ -113,7 +144,7 @@ def prepare_for_elevenlabs(text: str, *, keep_audio_tags: bool = False) -> str:
 
 
 def should_flush_tts_chunk(buf: str, first_flushed: bool) -> bool:
-    """決定是否將 LLM 緩衝字送進 ElevenLabs WS，避免切斷「不睡」「早點睡」「銀行」「重複」「看著」等雙字詞造成變調。"""
+    """決定是否將 LLM 緩衝字送進 ElevenLabs WS，避免切斷「這麼」「不睡」「早點睡」「銀行」「重複」「看著」等雙字詞造成變調。"""
     if not buf:
         return False
     last_char = buf[-1]

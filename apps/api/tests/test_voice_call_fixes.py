@@ -11,7 +11,7 @@ def test_tts_preprocess_simplified_and_chunk_boundary():
     assert tts_preprocess.supports_language_code("eleven_v3") is False
 
     out1 = tts_preprocess.prepare_for_elevenlabs("這麼晚了還不睡喔？")
-    assert "这" in out1 and "么" in out1 and "还" in out1 and "睡" in out1
+    assert "這麼" in out1 and "还" in out1 and "睡" in out1
     assert "喔" not in out1
     assert "哦" in out1
 

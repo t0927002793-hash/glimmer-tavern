@@ -141,6 +141,36 @@ def _is_loopback_ip(raw: str | None) -> bool:
         return False
 
 
+# Cloudflare 官方代理網段（IPv4 & IPv6），避免從 X-Forwarded-For 誤抓 Cloudflare 邊緣共用 IP
+_CLOUDFLARE_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = tuple(
+    ipaddress.ip_network(cidr, strict=False)
+    for cidr in (
+        "173.245.48.0/20",
+        "103.21.244.0/22",
+        "103.22.200.0/22",
+        "103.31.4.0/22",
+        "141.101.64.0/18",
+        "108.162.192.0/18",
+        "190.93.240.0/20",
+        "188.114.96.0/20",
+        "197.234.240.0/22",
+        "198.41.128.0/17",
+        "162.158.0.0/15",
+        "104.16.0.0/13",
+        "104.24.0.0/14",
+        "172.64.0.0/13",
+        "131.0.72.0/22",
+        "2400:cb00::/32",
+        "2606:4700::/32",
+        "2803:f800::/32",
+        "2405:b500::/32",
+        "2405:8100::/32",
+        "2a06:98c0::/29",
+        "2c0f:f248::/32",
+    )
+)
+
+
 def _is_private_or_internal_ip(raw: str | None) -> bool:
     clean = _normalize_ip(raw)
     if not clean:
@@ -152,33 +182,62 @@ def _is_private_or_internal_ip(raw: str | None) -> bool:
         return True
 
 
-def extract_client_ip(headers, client_host: str | None) -> str:
-    """HTTP 與 WebSocket 共用的防偽造客戶端 IP 解析。
+def is_cloudflare_ip(raw: str | None) -> bool:
+    clean = _normalize_ip(raw)
+    if not clean:
+        return False
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    return any(addr in net for net in _CLOUDFLARE_NETWORKS)
+
+
+def _is_usable_client_ip(raw: str | None) -> bool:
+    return not _is_private_or_internal_ip(raw) and not is_cloudflare_ip(raw)
+
+
+def extract_client_ip_with_meta(headers, client_host: str | None) -> tuple[str, str]:
+    """HTTP 與 WebSocket 共用的防偽造客戶端 IP 解析（同時回傳來源標籤供日誌稽核）。
     - 非 Render 環境一律不信任代理標頭（防止 X-Forwarded-For 偽造）。
-    - Render 環境優先信任本機 render-proxy.mjs 覆寫的 x-glimmer-real-ip（僅限 loopback 來路）、
-      Cloudflare cf-connecting-ip / true-client-ip / x-render-client-ip，
-      否則從 X-Forwarded-For 由右往左取最右側非內網 IP（忽略攻擊者在最左側塞入的偽造 IP）。
+    - Render 環境解析順序：
+      1. 本機 render-proxy.mjs 覆寫的 x-glimmer-real-ip（僅限 loopback 來路且非內網／非 Cloudflare）
+      2. Cloudflare cf-connecting-ip（有效公網且非 Cloudflare 代理段）
+      3. true-client-ip / x-render-client-ip（有效公網且非 Cloudflare 代理段）
+      4. X-Forwarded-For 由右往左掃描，跳過內網 IP 與 Cloudflare 代理段，取最右側真實用戶 IP
+      5. 退路：X-Forwarded-For 最右側非內網 IP → socket remote host
     """
     host = _normalize_ip(client_host)
     if settings.on_render:
         if _is_loopback_ip(host):
-            if proxy_ip := _normalize_ip(headers.get("x-glimmer-real-ip")):
-                return proxy_ip
+            proxy_ip = _normalize_ip(headers.get("x-glimmer-real-ip"))
+            if proxy_ip and _is_usable_client_ip(proxy_ip):
+                return proxy_ip, "render-proxy"
         for hdr in ("cf-connecting-ip", "true-client-ip", "x-render-client-ip"):
-            if ip := _normalize_ip(headers.get(hdr)):
-                return ip
+            ip = _normalize_ip(headers.get(hdr))
+            if ip and _is_usable_client_ip(ip):
+                return ip, hdr
         if xff := headers.get("x-forwarded-for"):
             parts = [_normalize_ip(p) for p in xff.split(",") if _normalize_ip(p)]
             for candidate in reversed(parts):
+                if _is_usable_client_ip(candidate):
+                    return candidate, "xff-rightmost-non-cf"
+            for candidate in reversed(parts):
                 if not _is_private_or_internal_ip(candidate):
-                    return candidate
+                    return candidate, "xff-rightmost-fallback"
             if parts:
-                return parts[-1]
-    return host or "unknown"
+                return parts[-1], "xff-last"
+    return (host or "unknown"), "socket"
+
+
+def extract_client_ip(headers, client_host: str | None) -> str:
+    ip, _ = extract_client_ip_with_meta(headers, client_host)
+    return ip
 
 
 def client_ip(request: Request) -> str:
     return extract_client_ip(request.headers, request.client.host if request.client else None)
+
 
 
 def make_anon_cookie_value() -> str:
