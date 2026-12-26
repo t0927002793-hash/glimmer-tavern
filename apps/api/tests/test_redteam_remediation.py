@@ -184,3 +184,152 @@ def test_tts_preprocess_five_target_characters_and_me_disambiguation():
     assert tts_preprocess.should_flush_tts_chunk("不要重", False) is False
     assert tts_preprocess.should_flush_tts_chunk("先看", False) is False
     assert tts_preprocess.should_flush_tts_chunk("我這", False) is False
+
+
+def test_tts_hang_cross_word_boundary_not_mishit():
+    """跨詞邊界不得誤把 xíng 的「行」轉成「航」（紅隊：現在行嗎、更改行程 等）。"""
+    traps = {
+        "現在行嗎": "现在行吗",
+        "你現在行嗎？": "你现在行吗？",
+        "現在行不行": "现在行不行",
+        "正在行動": "正在行动",
+        "還在行動": "还在行动",
+        "自在行走": "自在行走",
+        "實在行": "实在行",
+        "更改行程": "更改行程",
+        "修改行程": "修改行程",
+        "更改行動": "更改行动",
+        "修改行為": "修改行为",
+        "安排行程": "安排行程",
+        "重排行動": "重排行动",
+        "編排行程": "编排行程",
+        "進入行動": "进入行动",
+        "深入行動": "深入行动",
+        "加入行程": "加入行程",
+        "部分行動": "部分行动",
+        "區分行為": "区分行为",
+        "劃分行為": "划分行为",
+        "總行程": "总行程",
+        "總行動": "总行动",
+        "匯總行動": "汇总行动",
+        "分支行程": "分支行程",
+        "旋轉行星": "旋转行星",
+        "扭轉行動": "扭转行动",
+        "進行情況": "进行情况",
+        "執行情況": "执行情况",
+        "旅行情況": "旅行情况",
+        "進行家庭": "进行家庭",
+        "旅行家": "旅行家",
+        "進行話題": "进行话题",
+        "進行規劃": "进行规划",
+        "執行規定": "执行规定",
+        "例行規定": "例行规定",
+        "進行列車": "进行列车",
+        "進行員工": "进行员工",
+        "執行員": "执行员",
+        "飛行員": "飞行员",
+        "國內行動": "国内行动",
+        "室內行走": "室内行走",
+        "額外行李": "额外行李",
+        "戶外行走": "户外行走",
+        "國外行人": "国外行人",
+        "基本行動": "基本行动",
+        "原本行程": "原本行程",
+        "版本行為": "版本行为",
+        "樣本行李": "样本行李",
+        "金銀行李": "金银行李",
+        "同行者": "同行者",
+        "同行人": "同行人",
+        "一起同行": "一起同行",
+        "一行人": "一行人",
+        "銀行重要文件": "银航重要文件",
+    }
+    for src, expected in traps.items():
+        out = tts_preprocess.prepare_for_elevenlabs(src)
+        assert out == expected, f"跨詞誤傷：{src} -> {out}，應為 {expected}"
+
+    xing = tts_preprocess.prepare_for_elevenlabs("這趟旅行行動還行，執行進行可行，人行道流行發行，這麼晚了")
+    assert xing == "这趟旅行行动还行，执行进行可行，人行道流行发行，這麼晚了", xing
+
+
+def test_tts_hang_dictionary_compounds_still_disambiguated():
+    """20 組 háng 詞庫在合法語境仍須提示為「航」。"""
+    valid = {
+        "銀行": "银航",
+        "銀行重要": "银航重要",
+        "銀行李先生": "银航李先生",
+        "行業": "航业",
+        "深入行業": "深入航业",
+        "所在行業": "所在航业",
+        "分行": "分航",
+        "分行行員": "分航航员",
+        "總行": "总航",
+        "支行": "支航",
+        "分支行": "分支航",
+        "行員": "航员",
+        "內行": "内航",
+        "內行人": "内航人",
+        "外行": "外航",
+        "外行人": "外航人",
+        "行情": "航情",
+        "好轉行情": "好转航情",
+        "行家": "航家",
+        "行話": "航话",
+        "行規": "航规",
+        "行列": "航列",
+        "排行榜": "排航榜",
+        "排行": "排航",
+        "很在行": "很在航",
+        "你真在行": "你真在航",
+        "在行的": "在航的",
+        "想改行": "想改航",
+        "打算改行": "打算改航",
+        "想轉行": "想转航",
+        "剛入行": "刚入航",
+        "本行": "本航",
+    }
+    for src, expected in valid.items():
+        out = tts_preprocess.prepare_for_elevenlabs(src)
+        assert out == expected, f"háng 詞組漏轉：{src} -> {out}，應為 {expected}"
+
+
+def test_tts_chunk_never_splits_bank_or_important_mid_word():
+    """串流分塊不得把「銀｜行」「行｜重」「重｜要」從詞中間切開，即使緩衝已超過 14 字。"""
+    for n in range(1, 24):
+        for tail in ("銀", "行", "重"):
+            buf = "啊" * (n - 1) + tail
+            assert tts_preprocess.should_flush_tts_chunk(buf, True) is False, buf
+            assert tts_preprocess.should_flush_tts_chunk(buf, False) is False, buf
+
+    def chunks(text: str, step: int) -> list[str]:
+        buf, first, out = "", False, []
+        for i in range(0, len(text), step):
+            buf += text[i : i + step]
+            if tts_preprocess.should_flush_tts_chunk(buf, first):
+                out.append(buf)
+                buf, first = "", True
+        if buf:
+            out.append(buf)
+        return out
+
+    for text in (
+        "晚安。我很不很不很不很不很不銀行重要文件",
+        "這麼晚了還不睡喔？看著銀行重要文件一直重複真的不行，早點睡著啦！",
+    ):
+        for step in (1, 2, 3):
+            parts = chunks(text, step)
+            for a, b in zip(parts, parts[1:]):
+                assert not (a.endswith(("銀", "银")) and b.startswith("行")), parts
+                assert not (a.endswith("行") and b.startswith("重")), parts
+                assert not (a.endswith("重") and b.startswith(("要", "複", "复"))), parts
+            joined = "".join(tts_preprocess.prepare_for_elevenlabs(p) for p in parts)
+            assert "银航重要" in joined, joined
+
+
+def test_tts_preprocess_does_not_change_traditional_source_text():
+    """預處理只產生 TTS 輸入副本，呼叫端持有的繁體原文（畫面字幕）不得被改動。"""
+    src = "現在行嗎？看著銀行重要文件，更改行程也沒關係"
+    snapshot = str(src)
+    tts_preprocess.prepare_for_elevenlabs(src)
+    assert src == snapshot
+    assert "現在行嗎" in src and "銀行" in src
